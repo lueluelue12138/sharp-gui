@@ -483,7 +483,7 @@ export function PhotoGalleryView({ hidden, onPhotoTool }: { hidden?: boolean; on
 
   const handleRefresh = useCallback(async () => {
     try {
-      if (currentAlbum && isLocalAccess && !currentAlbum.system) {
+      if (currentAlbum && !currentAlbum.system) {
         await rescanPhotoAlbum(currentAlbum.id);
       }
       await refreshAlbums();
@@ -496,7 +496,7 @@ export function PhotoGalleryView({ hidden, onPhotoTool }: { hidden?: boolean; on
     } catch {
       setError(t('photoAlbumScanFailed'));
     }
-  }, [currentAlbum, currentAlbumAvailable, currentPhotoAlbumId, isLocalAccess, loadPhotos, refreshAlbums, t]);
+  }, [currentAlbum, currentAlbumAvailable, currentPhotoAlbumId, loadPhotos, refreshAlbums, t]);
 
   const handleUploadPhotos = useCallback(async (files: FileList | File[]) => {
     if (!currentAlbum) {

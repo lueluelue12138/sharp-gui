@@ -85,10 +85,9 @@ def delete_photo_album(album_id):
 @bp.route("/api/photo-albums/<album_id>/scan", methods=["POST"])
 def scan_photo_album_endpoint(album_id):
     """重新扫描照片相册。"""
-    if not g.is_owner:
-        return jsonify({"error": "Photo albums can only be rescanned from localhost"}), 403
-
     payload, status_code = photo_gallery.rescan_photo_album(get_paths(), album_id)
+    if not g.is_owner and payload.get("success") is False:
+        payload["error"] = payload["album"].get("error") or "Photo album scan failed"
     return jsonify(payload), status_code
 
 

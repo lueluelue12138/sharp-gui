@@ -2,6 +2,7 @@ import json
 import time
 from io import BytesIO
 
+import pytest
 from werkzeug.security import generate_password_hash
 
 from backend.app_factory import create_app
@@ -391,6 +392,50 @@ def test_remote_photo_upload_gate_disabled_is_owner_only(config_file, workspace)
         )
         assert response.status_code == 403
         assert response.get_json()["code"] == "OWNER_REQUIRED"
+
+
+@pytest.mark.parametrize("gate_enabled", [False, True])
+def test_remote_album_scan_follows_gallery_access(config_file, workspace, gate_enabled):
+    album_dir = workspace / "album"
+    album_dir.mkdir()
+    (album_dir / "new.png").write_bytes(make_png_bytes().getvalue())
+    write_config(config_file, {
+        "workspace_folder": str(workspace),
+        "access_control": make_access_config(
+            enabled=gate_enabled,
+            password_hash=generate_password_hash("password123") if gate_enabled else "",
+        ),
+        "photo_gallery_roots": [{"id": "album1", "name": "Album", "path": str(album_dir), "enabled": True}],
+    })
+    app = create_app()
+    app.config["TESTING"] = True
+    scan_url = "/api/photo-albums/album1/scan"
+
+    with app.test_client() as client:
+        if gate_enabled:
+            blocked = remote_post(client, scan_url)
+            assert blocked.status_code == 401
+            assert blocked.get_json()["code"] == "AUTH_REQUIRED"
+            assert remote_post(client, "/api/auth/login", json={"password": "password123"}).status_code == 200
+
+        blocked_origin = remote_post(client, scan_url, headers={"Origin": "https://unrelated.example"})
+        assert blocked_origin.status_code == 403
+        assert blocked_origin.get_json()["code"] == "ORIGIN_FORBIDDEN"
+
+        response = remote_post(client, scan_url)
+        assert response.status_code == 200
+        assert response.get_json()["success"] is True
+        assert response.get_json()["media_count"] == 1
+        assert remote_get(client, "/api/photo-albums/album1/photos").get_json()["total"] == 1
+        assert remote_post(client, "/api/photo-albums/missing/scan").status_code == 404
+
+        assert remote_post(client, "/api/photo-albums", json={}).get_json()["code"] == "OWNER_REQUIRED"
+        delete = client.delete(
+            "/api/photo-albums/album1", base_url="http://192.168.1.2",
+            environ_overrides={"REMOTE_ADDR": "192.168.1.50"},
+        )
+        assert delete.status_code == 403
+        assert delete.get_json()["code"] == "OWNER_REQUIRED"
 
 
 def test_remote_photo_upload_gate_enabled_accepts_unlocked_client(config_file, workspace):
