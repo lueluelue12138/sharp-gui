@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 import { useTranslation } from 'react-i18next';
 import { useShallow } from 'zustand/react/shallow';
@@ -13,8 +13,9 @@ import {
   generateFromImages,
   importModelAssets,
 } from '@/api';
+import { openPortraitResult, recentPortraitJobs, uploadPortrait } from '@/api/portrait';
 import { AccessGate, AccessSetupPrompt } from '@/components/auth';
-import { ImageViewer, Loading } from '@/components/common';
+import { ConfirmDialog, ImageViewer, Loading } from '@/components/common';
 import { CloseIcon, CloudUploadIcon } from '@/components/common/Icons';
 import { ParticleBackground } from '@/components/common/ParticleBackground';
 import { GlobalTooltip } from '@/components/common/Tooltip';
@@ -32,12 +33,19 @@ import {
   VideoReconstructionGuide,
 } from '@/components/photoGallery';
 import { ViewerCanvas } from '@/components/viewer/ViewerCanvas/ViewerCanvas';
+import { PortraitWorkbench } from '@/components/portrait/PortraitWorkbench';
+import { restoreCaptureView } from '@/components/portrait/PortraitWorkbench/portraitRenderer';
 import { useTaskQueue } from '@/hooks/useTaskQueue';
 import { useModelSourceLinks } from '@/hooks/useModelSources';
 import { SourceModelPanel } from '@/components/photoGallery/SourceModelPanel';
+import { ImageEditWorkbench } from '@/components/photoGallery/ImageEditWorkbench';
 import { useAppStore } from '@/store';
+import { clearPortraitSession, newPortraitId, portraitSourceKey, readPortraitSession, removePortraitDraft, savePortraitDraft, savePortraitSession } from '@/store/portraitSession';
+import type { AngleWorkspace, EnqueuePortraitBatch, PortraitWorkspaceActions } from '@/store/portraitSession';
 import { localizeModelAssetError, resolveModelAssetSource } from '@/utils';
 import { detectImportedModelOrientation } from '@/utils/importedModelPreview';
+import type { PhotoItem } from '@/types';
+import type { PhotoTool, PortraitTask, PortraitUpload } from '@/types/portrait';
 import type {
   ModelAssetImportFileEntry,
   ModelAssetImportPhase,
@@ -46,6 +54,10 @@ import type {
 import './App.css';
 
 const ACCESS_SETUP_PROMPT_SUPPRESSED_KEY = 'sharp-access-setup-prompt-suppressed';
+const AngleWorkbench = memo(PortraitWorkbench);
+const EditWorkbench = memo(ImageEditWorkbench);
+const PHOTO_PICKER_WORKSPACE = 'photo-picker';
+
 type DroppedModelFormat = 'ply' | 'splat' | 'spz' | 'rad';
 type ModelAssetImportOrigin = 'library' | 'preview' | 'main-batch';
 
@@ -165,6 +177,25 @@ function App() {
   const { t } = useTranslation();
   const [showAccessSetupPrompt, setShowAccessSetupPrompt] = useState(false);
   const [modelAssetLibraryOpen, setModelAssetLibraryOpen] = useState(false);
+  const [restoredAngles] = useState(readPortraitSession);
+  const [angleWorkspaces, setAngleWorkspaces] = useState<AngleWorkspace[]>(restoredAngles.workspaces);
+  const [{ active: activeAngleId, tasks: angleTasks }, setAngleQueue] = useState({
+    active: restoredAngles.active, tasks: restoredAngles.tasks,
+  });
+  const [legacyRecoveryDone, setLegacyRecoveryDone] = useState(Boolean(restoredAngles.legacyRecoveryDone || restoredAngles.workspaces.length));
+  const angleActions = useRef(new Map<string, PortraitWorkspaceActions>());
+  const batchPreparations = useRef(new Map<AbortController, string>());
+  const preparationOrder = useRef(Promise.resolve());
+  const [preparingBatches, setPreparingBatches] = useState(0);
+  const [angleCancellation, setAngleCancellation] = useState<{ task: PortraitTask; fromWorkbench: boolean }>();
+  const [cancellingAngle, setCancellingAngle] = useState(false);
+  const [angleCancellationError, setAngleCancellationError] = useState<string>();
+  const [angleCacheRevision, setAngleCacheRevision] = useState(0);
+  const angleTasksActive = preparingBatches > 0 || angleTasks.some(({ status }) => status === 'queued' || status === 'running');
+  const nextPortraitSubmission = angleWorkspaces.find((workspace) => workspace.queueState === 'waiting')?.id;
+  const clearAnglePreviews = useCallback(() => setAngleCacheRevision((revision) => revision + 1), []);
+  const restoredAngleView = useRef(false);
+  const hadAngleAccess = useRef(false);
   const [temporaryModelPreview, setTemporaryModelPreview] = useState<TemporaryModelPreview | null>(null);
   const temporaryModelPreviewRef = useRef<TemporaryModelPreview | null>(null);
   const [modelAssetImportDialog, setModelAssetImportDialog] = useState<ModelAssetImportDialogState | null>(null);
@@ -248,6 +279,251 @@ function App() {
   );
   const canWriteModelAssets = canGenerateModels;
   const canDeleteModelAssets = isOwnerAccess;
+  const angleActive = activeView === 'photos' && activeAngleId !== null;
+  const hasPrivateAccess = isAuthenticated || isOwnerAccess;
+
+  const relatedTasks = angleActive ? angleTasks.filter((task) => task.originId === activeAngleId) : [];
+  const visibleBatchTask = relatedTasks.find((task) => task.status === 'running')
+    ?? relatedTasks.filter((task) => task.status === 'queued').sort((a, b) => a.startedAt - b.startedAt)[0];
+
+  const closeAngle = useCallback(() => setAngleQueue((previous) => ({ ...previous, active: null })), []);
+
+  useEffect(() => {
+    if (!authStatus) return;
+    if (hasPrivateAccess) {
+      hadAngleAccess.current = true;
+      if (!restoredAngleView.current) {
+        restoredAngleView.current = true;
+        if (restoredAngles.active) useAppStore.getState().setActiveView('photos');
+      }
+    } else if (hadAngleAccess.current) {
+      hadAngleAccess.current = false;
+      for (const controller of batchPreparations.current.keys()) controller.abort();
+      setAngleWorkspaces([]);
+      setAngleQueue({ active: null, tasks: [] });
+      setLegacyRecoveryDone(false);
+      setAngleCancellation(undefined);
+      clearPortraitSession();
+    }
+  }, [authStatus, hasPrivateAccess, restoredAngles.active]);
+
+  useLayoutEffect(() => {
+    if (hasPrivateAccess) savePortraitSession({
+      workspaces: angleWorkspaces, tasks: angleTasks, active: angleActive ? activeAngleId : null, legacyRecoveryDone,
+    });
+  }, [activeAngleId, angleActive, angleTasks, angleWorkspaces, hasPrivateAccess, legacyRecoveryDone]);
+
+  useEffect(() => {
+    if (!isOwnerAccess || legacyRecoveryDone) return;
+    const controller = new AbortController();
+    void recentPortraitJobs(controller.signal).then((jobs) => {
+      if (controller.signal.aborted) return;
+      const workspaces = jobs.map((job, index) => {
+        const id = `recovered:${job.id}`;
+        savePortraitDraft(id, {
+          source: job.source, model: job.model ?? undefined, lens: job.lens, edge: job.edge,
+          ...(job.camera && job.model ? restoreCaptureView(job.camera, job.model) : {}),
+          pending: { stage: job.stage, startedAt: job.started_at, job: job.job },
+        });
+        return { id, sourceKey: `source:${job.source.url}`, uploadName: t('portrait.recoveredPhoto', { number: index + 1 }) };
+      });
+      if (workspaces.length) setAngleWorkspaces((previous) => [...previous, ...workspaces]);
+      setLegacyRecoveryDone(true);
+    }).catch(() => {});
+    return () => controller.abort();
+  }, [isOwnerAccess, legacyRecoveryDone, t]);
+
+  const selectAngle = useCallback((id: string) => {
+    const store = useAppStore.getState();
+    store.setPreviewPhoto(null);
+    store.setActiveView('photos');
+    setSidebarOpen(false);
+    setAngleQueue((previous) => ({ ...previous, active: id }));
+  }, [setSidebarOpen]);
+
+  const markPortraitSubmitted = useCallback((id: string) => {
+    setAngleWorkspaces((previous) => previous.some((workspace) => workspace.id === id && workspace.queueState === 'waiting')
+      ? previous.map((workspace) => workspace.id === id ? { ...workspace, queueState: 'submitted' } : workspace)
+      : previous);
+  }, []);
+
+  const updateAngleTask = useCallback((task: PortraitTask) => {
+    if (task.status === 'completed' || task.status === 'failed') markPortraitSubmitted(task.workspaceId);
+    const mayOpenResult = task.status === 'completed' && useAppStore.getState().activeView === 'photos';
+    const preparingOrigins = mayOpenResult ? new Set(batchPreparations.current.values()) : undefined;
+    setAngleQueue((previous) => {
+      const last = previous.tasks.find((item) => item.workspaceId === task.workspaceId);
+      if (!last) return { ...previous, tasks: [task, ...previous.tasks] };
+      if (last.stage === task.stage && last.status === task.status
+          && last.progress?.node === task.progress?.node && last.progress?.value === task.progress?.value
+          && last.progress?.max === task.progress?.max
+          && last.startedAt === task.startedAt && last.filename === task.filename) return previous;
+      const origin = last.originId;
+      const openResult = mayOpenResult && origin && origin === previous.active && !preparingOrigins?.has(origin)
+        && !previous.tasks.some((item) => item.originId === origin && item.workspaceId !== task.workspaceId
+          && (item.status === 'queued' || item.status === 'running'));
+      return {
+        active: openResult ? task.workspaceId : previous.active,
+        tasks: previous.tasks.map((item) => item.workspaceId === task.workspaceId
+          ? { ...item, ...task, progress: task.progress } : item),
+      };
+    });
+  }, [markPortraitSubmitted]);
+
+  const enqueuePortraitBatch = useCallback<EnqueuePortraitBatch>(({ stage, filename, count, originId, photo, prepare }) => {
+    const controller = new AbortController();
+    batchPreparations.current.set(controller, originId);
+    setPreparingBatches((previous) => previous + 1);
+    const startedAt = Date.now();
+    // Start capturing immediately, but append batches in click order even if uploads finish out of order.
+    const prepared = prepare(controller.signal);
+    void prepared.catch(() => {});
+    const queued = preparationOrder.current.then(async () => {
+      const { draft, options } = await prepared;
+      controller.signal.throwIfAborted();
+      const tool = stage === 'edit' || stage === 'extend' ? stage : 'reframe';
+      const workspaces: AngleWorkspace[] = [];
+      const tasks: PortraitTask[] = [];
+      for (let index = 0; index < count; index += 1) {
+        const id = newPortraitId();
+        const seed = typeof options.seed === 'number' ? Number((BigInt(options.seed) + BigInt(index)) % (1n << 53n)) : undefined;
+        const jobOptions = seed === undefined ? options : { ...options, seed };
+        const variant = seed === undefined ? draft
+          : tool === 'reframe' ? { ...draft, seed } : { ...draft, edit: { ...draft.edit, seed: String(seed) } };
+        const initialDraft = { ...variant, pending: { stage, options: jobOptions, startedAt, requestId: id } };
+        savePortraitDraft(id, initialDraft);
+        workspaces.push({ id, tool, photo, uploadName: filename, queueState: 'waiting', initialDraft });
+        tasks.push({ workspaceId: id, originId, filename, stage, tool, status: 'queued', startedAt,
+          batch: count > 1 ? { index: index + 1, count } : undefined });
+      }
+      setAngleWorkspaces((previous) => {
+        const origin = previous.find(({ id }) => id === originId);
+        const sourceKey = origin ? portraitSourceKey(origin) : `workspace:${originId}`;
+        return [...previous, ...workspaces.map((workspace) => ({ ...workspace, sourceKey }))];
+      });
+      setAngleQueue((previous) => ({ ...previous, tasks: [...tasks, ...previous.tasks] }));
+    }).finally(() => {
+      batchPreparations.current.delete(controller);
+      setPreparingBatches((previous) => previous - 1);
+    });
+    preparationOrder.current = queued.catch(() => {});
+    return queued;
+  }, []);
+
+  const registerAngleActions = useCallback((id: string, actions: PortraitWorkspaceActions) => {
+    const registered = angleActions.current;
+    registered.set(id, actions);
+    return () => { registered.delete(id); };
+  }, []);
+
+  const removeAngle = useCallback((id: string) => {
+    for (const [controller, originId] of batchPreparations.current) {
+      if (originId === id) controller.abort();
+    }
+    angleActions.current.get(id)?.dispose();
+    removePortraitDraft(id);
+    setAngleWorkspaces((previous) => previous.filter((workspace) => workspace.id !== id));
+    setAngleQueue((previous) => ({
+      active: previous.active === id ? null : previous.active,
+      tasks: previous.tasks.filter((task) => task.workspaceId !== id),
+    }));
+  }, []);
+
+  const requestCloseAngle = useCallback((id: string, fromWorkbench = false) => {
+    const task = angleTasks.find((item) => item.workspaceId === id);
+    if (task && (task.status === 'running' || task.status === 'queued')) {
+      setAngleCancellation({ task, fromWorkbench });
+      setAngleCancellationError(undefined);
+    } else {
+      removeAngle(id);
+    }
+  }, [angleTasks, removeAngle]);
+
+  const closeAngleGroup = useCallback(async (ids: string[]) => {
+    const selected = new Set(ids);
+    const sources = new Set(angleWorkspaces.filter((workspace) => selected.has(workspace.id)).map(portraitSourceKey));
+    const workspaces = angleWorkspaces.filter((workspace) => sources.has(portraitSourceKey(workspace)));
+    const closing = new Set(workspaces.map((workspace) => workspace.id));
+    for (const [controller, originId] of batchPreparations.current) {
+      if (closing.has(originId)) controller.abort();
+    }
+    const running: Array<{ id: string; actions?: PortraitWorkspaceActions }> = [];
+    for (const workspace of workspaces) {
+      const task = angleTasks.find((item) => item.workspaceId === workspace.id);
+      const waiting = workspace.queueState === 'waiting' && workspace.id !== nextPortraitSubmission;
+      if (waiting || !task || (task.status !== 'running' && task.status !== 'queued')) {
+        removeAngle(workspace.id);
+      } else {
+        running.push({ id: workspace.id, actions: angleActions.current.get(workspace.id) });
+      }
+    }
+    // 先移除尚未提交的任务，避免取消当前任务时继续启动同组的下一张。
+    const results = await Promise.allSettled(running.map(async ({ id, actions }) => {
+      if (!actions) throw new Error(t('portrait.taskQueue.cancelError'));
+      await actions.cancel();
+      removeAngle(id);
+    }));
+    const failed = results.find((result) => result.status === 'rejected');
+    if (failed?.status === 'rejected') throw failed.reason;
+  }, [angleTasks, angleWorkspaces, nextPortraitSubmission, removeAngle, t]);
+
+  async function cancelAngleTask() {
+    if (!angleCancellation || cancellingAngle) return;
+    const id = angleCancellation.task.workspaceId;
+    const actions = angleActions.current.get(id);
+    if (!actions) {
+      setAngleCancellationError(t('portrait.taskQueue.cancelError'));
+      return;
+    }
+    setCancellingAngle(true);
+    setAngleCancellationError(undefined);
+    try {
+      await actions.cancel();
+      removeAngle(id);
+      setAngleCancellation(undefined);
+    } catch (problem) {
+      const code = problem instanceof ApiError ? problem.data?.code : undefined;
+      setAngleCancellationError(t(code === 'portraitOffline' ? 'portrait.taskQueue.cancelOffline'
+        : code === 'portraitExpired' ? 'portrait.taskQueue.cancelUnavailable' : 'portrait.taskQueue.cancelError'));
+    } finally {
+      setCancellingAngle(false);
+    }
+  }
+
+  function openPhotoGallery() {
+    closeAngle();
+    useAppStore.getState().setActiveView('photos');
+    setSidebarOpen(false);
+  }
+
+  const openPhotoTool = useCallback((tool: PhotoTool, photo?: PhotoItem) => {
+    const photoKey = photo ? `gallery:${photo.id}` : PHOTO_PICKER_WORKSPACE;
+    const id = tool === 'reframe' ? photoKey : `${tool}:${photoKey}`;
+    setAngleWorkspaces((previous) => previous.some((workspace) => workspace.id === id) ? previous : [...previous, { id, tool, photo }]);
+    selectAngle(id);
+  }, [selectAngle]);
+
+  const openToolSource = useCallback((tool: PhotoTool, filename: string, load: (signal: AbortSignal) => Promise<PortraitUpload>, sourceKey?: string) => {
+    const id = `upload:${newPortraitId()}`;
+    const startedAt = Date.now();
+    const controller = new AbortController();
+    const result = load(controller.signal);
+    // The receiving workbench handles the error once it mounts.
+    void result.catch(() => {});
+    setAngleWorkspaces((previous) => [...previous, {
+      id, tool, sourceKey: sourceKey ?? `workspace:${id}`, upload: { filename, startedAt, result, abort: () => controller.abort() },
+    }]);
+    selectAngle(id);
+  }, [selectAngle]);
+  const openAngleUpload = useCallback((file: File) => {
+    openToolSource('reframe', file.name, (signal) => uploadPortrait('source', file, signal));
+  }, [openToolSource]);
+  const openImageUpload = useCallback((tool: 'edit' | 'extend', file: File) => {
+    openToolSource(tool, file.name, (signal) => uploadPortrait(`${tool}-source`, file, signal));
+  }, [openToolSource]);
+  const openToolResult = useCallback((tool: PhotoTool, image: string, name?: string) => {
+    openToolSource(tool, name ?? t('photoTools.result'), (signal) => openPortraitResult(image, signal), `result:${image}`);
+  }, [openToolSource, t]);
 
   const replaceTemporaryModelPreview = useCallback((next: TemporaryModelPreview | null) => {
     const previous = temporaryModelPreviewRef.current;
@@ -620,15 +896,18 @@ function App() {
   ]);
 
   const handleFileDrop = useCallback((e: React.DragEvent) => {
+    if (!e.dataTransfer.types.includes('Files')) return;
     e.preventDefault();
     e.stopPropagation();
+    if (angleActive) return;
     
     const files = e.dataTransfer?.files;
     if (!files || files.length === 0) return;
     void handleUpload(files);
-  }, [handleUpload]);
+  }, [angleActive, handleUpload]);
 
   const handleMainDragOver = useCallback((e: React.DragEvent) => {
+    if (!e.dataTransfer.types.includes('Files')) return;
     e.preventDefault();
     e.stopPropagation();
   }, []);
@@ -674,19 +953,26 @@ function App() {
 
       {/* Sidebar */}
       <Sidebar
+        onOpenGallery={openPhotoGallery}
+        angleTasks={angleTasks}
+        portraitSourceKeys={new Map(angleWorkspaces.map((workspace) => [workspace.id, portraitSourceKey(workspace)]))}
+        activeAngleId={angleActive ? activeAngleId : null}
+        onOpenAngle={selectAngle}
+        onCloseAngle={requestCloseAngle}
+        onCloseAngleGroup={closeAngleGroup}
         canGenerateModels={canGenerateModels}
         onGenerationBlocked={showGenerationPermissionError}
         onUpload={handleUpload}
       >
         {activeView === 'photos' ? (
-          <PhotoAlbumList />
-        ) : (
+          <PhotoAlbumList onOpenAlbum={closeAngle} />
+        ) : activeView === 'models' ? (
           <ModelAssetSidebarPanel
             canDeleteAssets={canDeleteModelAssets}
             onOpenLibrary={openModelAssetLibrary}
             onOpenModel={closeModelAssetLibrary}
           />
-        )}
+        ) : null}
       </Sidebar>
       
       {/* Main content */}
@@ -697,7 +983,29 @@ function App() {
       >
         {activeView === 'models' ? <ParticleBackground /> : null}
         
-        {activeView === 'photos' ? <PhotoGalleryView /> : (
+        {angleWorkspaces.map((workspace) => workspace.tool === 'edit' || workspace.tool === 'extend' ?
+          <EditWorkbench key={workspace.id} tool={workspace.tool} workspaceId={workspace.id} active={angleActive && activeAngleId === workspace.id}
+            batchTask={visibleBatchTask?.originId === workspace.id ? visibleBatchTask : undefined}
+            canGenerate={canGenerateModels} galleryPhoto={workspace.photo} initialUpload={workspace.upload}
+            canClearCache={!angleTasksActive} onCacheCleared={clearAnglePreviews}
+            uploadName={workspace.uploadName} savedTask={restoredAngles.tasks.find((task) => task.workspaceId === workspace.id)}
+            onBack={closeAngle} onClose={requestCloseAngle} onChoosePhoto={openImageUpload} onChooseGalleryPhoto={openPhotoTool}
+            onTaskUpdate={updateAngleTask} onContinue={openToolResult} registerActions={registerAngleActions}
+            enqueueBatch={enqueuePortraitBatch} onJobSubmitted={markPortraitSubmitted} initialDraft={workspace.initialDraft}
+            waitForSubmission={workspace.queueState === 'waiting' && workspace.id !== nextPortraitSubmission} />
+          : (
+          <AngleWorkbench key={workspace.id} workspaceId={workspace.id} active={angleActive && activeAngleId === workspace.id}
+            batchTask={visibleBatchTask?.originId === workspace.id ? visibleBatchTask : undefined}
+            canGenerate={canGenerateModels} galleryPhoto={workspace.photo} initialUpload={workspace.upload}
+            uploadName={workspace.uploadName} savedTask={restoredAngles.tasks.find((task) => task.workspaceId === workspace.id)}
+            previewCacheRevision={angleCacheRevision} canClearCache={!angleTasksActive} onCacheCleared={clearAnglePreviews}
+            onBack={closeAngle} onClose={requestCloseAngle} onChoosePhoto={openAngleUpload}
+            onTaskUpdate={updateAngleTask} onContinue={openToolResult} registerActions={registerAngleActions}
+            enqueueBatch={enqueuePortraitBatch} onJobSubmitted={markPortraitSubmitted} backgroundJob={Boolean(workspace.queueState)}
+            initialDraft={workspace.initialDraft}
+            waitForSubmission={workspace.queueState === 'waiting' && workspace.id !== nextPortraitSubmission} />
+        ))}
+        {activeView === 'photos' ? <PhotoGalleryView hidden={angleActive} onPhotoTool={openPhotoTool} /> : (
           modelAssetLibraryOpen && !currentModelUrl ? (
             <ModelAssetLibraryView
               canWriteAssets={canWriteModelAssets}
@@ -802,12 +1110,32 @@ function App() {
       <Help showCloseModel />
       
       {/* Lightbox / Image Viewer */}
-      <ImageViewer />
+      <ImageViewer onPhotoTool={openPhotoTool} />
       <SourceModelPanel />
 
       <VideoReconstructionDialog />
 
       <VideoReconstructionGuide />
+
+      {angleCancellation && <ConfirmDialog
+        isOpen
+        title={t('portrait.taskQueue.cancelTitle')}
+        message={angleCancellationError ?? (cancellingAngle ? t('portrait.taskQueue.cancelling')
+          : t('portrait.taskQueue.cancelMessage', {
+            name: angleCancellation.task.filename, tool: t(!angleCancellation.task.tool || angleCancellation.task.tool === 'reframe'
+              ? 'portrait.title' : `photoTools.${angleCancellation.task.tool}`),
+          }))}
+        confirmLabel={t('portrait.taskQueue.cancelTitle')}
+        cancelLabel={t(angleCancellation.fromWorkbench ? 'portrait.taskQueue.backInBackground' : 'portrait.taskQueue.keep')}
+        danger
+        isBusy={cancellingAngle}
+        onConfirm={() => void cancelAngleTask()}
+        onClose={() => { if (!cancellingAngle) setAngleCancellation(undefined); }}
+        onCancel={() => {
+          if (angleCancellation.fromWorkbench) closeAngle();
+          setAngleCancellation(undefined);
+        }}
+      />}
 
       <ModelAssetImportDialog
         isOpen={Boolean(modelAssetImportDialog)}

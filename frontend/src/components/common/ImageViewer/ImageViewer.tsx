@@ -19,9 +19,13 @@ import {
   createChromeSafePhotoPreviewUrl,
   shouldUseChromeSafePhotoPreview,
 } from '@/utils/ultraHdrPreview';
+import { downloadFile } from '@/utils/fileDownload';
 import { getGallerySourceVideoUrl } from '@/utils/gallery';
 import styles from './ImageViewer.module.css';
+import type { PhotoItem } from '@/types';
 import { SourceModelBadge } from '@/components/photoGallery/SourceModelBadge';
+import { PhotoToolMenu } from '@/components/photoGallery/PhotoToolMenu';
+import type { PhotoTool } from '@/types/portrait';
 
 const VIDEO_LONG_PRESS_MS = 260;
 const VIDEO_SCRUB_THRESHOLD_PX = 12;
@@ -79,7 +83,7 @@ function unlockScreenOrientation(): void {
   }
 }
 
-export function ImageViewer() {
+export function ImageViewer({ onPhotoTool }: { onPhotoTool?: (tool: PhotoTool, photo: PhotoItem) => void } = {}) {
   const {
     previewImage,
     previewPhoto,
@@ -187,7 +191,7 @@ export function ImageViewer() {
   // Handle Escape key to close
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && activePreview && !sourceModelTarget) {
+      if (e.key === 'Escape' && !e.defaultPrevented && activePreview && !sourceModelTarget) {
         handleClose();
       }
     };
@@ -808,42 +812,21 @@ export function ImageViewer() {
 
   const handleDownload = async () => {
     if (isDownloading) return;
-    
+    const downloadUrl = previewPhoto
+      ? previewPhoto.download_url
+      : sourceVideoUrl
+        ? `${sourceVideoUrl}?download=1`
+        : `/api/original/${encodeURIComponent(previewImage?.id ?? '')}?download=1`;
+
     try {
       setIsDownloading(true);
-      // Fetch the blob directly to bypass browser's default exact view behavior
-      const downloadUrl = previewPhoto
-        ? previewPhoto.download_url
-        : sourceVideoUrl
-          ? `${sourceVideoUrl}?download=1`
-          : `/api/original/${encodeURIComponent(previewImage?.id ?? '')}?download=1`;
-      const response = await fetch(downloadUrl, { credentials: 'same-origin' });
-      if (!response.ok) throw new Error('Download failed');
-      
-      const blob = await response.blob();
-      const headerFilename = response.headers.get('Content-Disposition')?.match(/filename="([^"]+)"/)?.[1];
-      const filename = previewPhoto?.name ?? previewImage?.source_name ?? headerFilename ?? `${activePreview.id}.jpg`;
-      
-      // Create temporary link and click it
-      const url = window.URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      
-      // Cleanup
-      window.URL.revokeObjectURL(url);
-      document.body.removeChild(a);
+      await downloadFile(downloadUrl, {
+        filename: previewPhoto?.name ?? previewImage?.source_name ?? undefined,
+        fallbackFilename: `${activePreview.id}.jpg`,
+      });
     } catch (err) {
       console.error('Download error:', err);
-      // Fallback
-      const fallbackUrl = previewPhoto
-        ? previewPhoto.download_url
-        : sourceVideoUrl
-          ? `${sourceVideoUrl}?download=1`
-          : `/api/original/${encodeURIComponent(previewImage?.id ?? '')}?download=1`;
-      window.open(fallbackUrl, '_blank');
+      window.open(downloadUrl, '_blank');
     } finally {
       setIsDownloading(false);
     }
@@ -1117,10 +1100,12 @@ export function ImageViewer() {
       onDoubleClick={handleDoubleClick}
     >
       <div className={styles.controls} onMouseDown={(e) => e.stopPropagation()} onClick={(e) => { e.stopPropagation(); setIsDragging(false); }}>
-        {previewPhoto ? <SourceModelBadge item={previewPhoto} preview /> : null}
+        {previewPhoto ? <SourceModelBadge item={previewPhoto} preview previewActionClassName={styles.glass} /> : null}
+        {onPhotoTool && previewPhoto?.media_type === 'image' &&
+          <PhotoToolMenu className={styles.photoTools} onSelect={(tool) => onPhotoTool(tool, previewPhoto)} />}
         {previewPhoto && !(modelSourceLinks[previewPhoto.id]?.total_count ?? previewPhoto.model_link?.total_count) && previewPhoto.media_type === 'image' ? (
           <button
-            className={`${styles.controlBtn} ${isConverting ? styles.downloading : ''}`}
+            className={`${styles.controlBtn} ${styles.glass} ${isConverting ? styles.downloading : ''}`}
             onClick={handleConvertPhoto}
             data-tooltip={t('photoConvertOne')}
             disabled={isConverting}
@@ -1131,7 +1116,7 @@ export function ImageViewer() {
         ) : null}
         {previewPhoto && !(modelSourceLinks[previewPhoto.id]?.total_count ?? previewPhoto.model_link?.total_count) && previewPhoto.media_type === 'video' ? (
           <button
-            className={styles.controlBtn}
+            className={`${styles.controlBtn} ${styles.glass}`}
             onClick={handleReconstructVideo}
             data-tooltip={t('videoReconGenerate3d')}
             type="button"
@@ -1140,7 +1125,7 @@ export function ImageViewer() {
           </button>
         ) : null}
         <button 
-          className={`${styles.controlBtn} ${isDownloading ? styles.downloading : ''}`} 
+          className={`${styles.controlBtn} ${styles.glass} ${isDownloading ? styles.downloading : ''}`}
           onClick={handleDownload}
           data-tooltip={previewPhoto ? t('photoDownload') : t('download')}
           disabled={isDownloading}
@@ -1149,7 +1134,7 @@ export function ImageViewer() {
           <DownloadIcon width={20} height={20} />
         </button>
         <button 
-          className={styles.controlBtn} 
+          className={`${styles.controlBtn} ${styles.glass}`}
           onClick={handleClose}
           data-tooltip={t('cancel') || 'Close'}
           type="button"
@@ -1525,6 +1510,7 @@ export function ImageViewer() {
         <div
           className={[
             styles.infoPanel,
+            styles.glass,
             isVideoPreview ? styles.videoInfoPanel : '',
           ].filter(Boolean).join(' ')}
           onClick={(event) => event.stopPropagation()}

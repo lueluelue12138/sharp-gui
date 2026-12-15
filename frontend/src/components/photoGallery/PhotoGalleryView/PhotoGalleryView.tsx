@@ -6,7 +6,6 @@ import { useShallow } from 'zustand/react/shallow';
 import {
   ApiError,
   addPhotoAlbum,
-  browseFolder,
   convertPhotosToModels,
   downloadPhotos,
   fetchPhotoAlbumPhotos,
@@ -20,9 +19,12 @@ import { PhotoMasonryGrid } from '@/components/photoGallery/PhotoMasonryGrid';
 import { PhotoSelectionBar } from '@/components/photoGallery/PhotoSelectionBar';
 import { PhotoToolbar } from '@/components/photoGallery/PhotoToolbar';
 import type { PhotoToolbarMode } from '@/components/photoGallery/PhotoToolbar';
+import { standardPhotoAccept, useImageDrop } from '@/hooks/useImageDrop';
+import { usePhotoAlbumFolderPicker } from '@/hooks/usePhotoAlbumFolderPicker';
 import { useAppStore } from '@/store';
 import { getPhotoAlbumErrorKey, isPhotoAlbumAvailable } from '@/utils/photoAlbums';
 import type { PhotoItem, PhotoMediaType } from '@/types';
+import type { PhotoTool } from '@/types/portrait';
 
 import styles from './PhotoGalleryView.module.css';
 
@@ -62,11 +64,12 @@ function getTouchDistance(touches: TouchList) {
   return Math.sqrt(dx * dx + dy * dy);
 }
 
-export function PhotoGalleryView() {
+export function PhotoGalleryView({ hidden, onPhotoTool }: { hidden?: boolean; onPhotoTool: (tool: PhotoTool, photo?: PhotoItem) => void }) {
   const { t } = useTranslation();
   const sourceRevision = useAppStore((state) => state.modelSourceRevision);
   const sourceServerRevision = useAppStore((state) => state.modelSourceServerRevision);
   const sourceRepairing = useAppStore((state) => state.modelSourceRepairing);
+  const photoQueryKey = useAppStore((state) => state.photoQueryKey);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const photoRequestRef = useRef(0);
   const hasCustomGridColumns = useRef(false);
@@ -354,12 +357,12 @@ export function PhotoGalleryView() {
 
   useEffect(() => {
     const state = useAppStore.getState();
-    if (state.photoQueryKey === `${currentPhotoAlbumId}|${sort}|${photoMediaType}` && !currentAlbumIsIndexing) {
+    if (photoQueryKey === `${currentPhotoAlbumId}|${sort}|${photoMediaType}` && !currentAlbumIsIndexing) {
       const frame = requestAnimationFrame(() => { if (scrollRef.current) scrollRef.current.scrollTop = state.photoScrollTop; });
       return () => cancelAnimationFrame(frame);
     }
     void loadPhotos(null, false);
-  }, [currentAlbumIsIndexing, currentPhotoAlbumId, loadPhotos, photoMediaType, sort]);
+  }, [currentAlbumIsIndexing, currentPhotoAlbumId, loadPhotos, photoMediaType, photoQueryKey, sort]);
 
   useEffect(() => {
     if (!currentAlbum?.system || sourceRepairing) return;
@@ -473,28 +476,10 @@ export function PhotoGalleryView() {
     }
   }, [isAddingAlbum, refreshAlbums, setCurrentPhotoAlbum, t]);
 
-  const handleAddAlbum = useCallback(async () => {
-    if (!isLocalAccess) {
-      return;
-    }
-
-    let selectedPath: string | undefined;
-    try {
-      const result = await browseFolder(t('photoSelectFolder'));
-      if (result.success && result.path) {
-        selectedPath = result.path;
-      }
-    } catch {
-      // Fall back to manual path input.
-    }
-
-    if (!selectedPath) {
-      setPathDialogOpen(true);
-      return;
-    }
-
-    void submitAlbumPath(selectedPath);
-  }, [isLocalAccess, submitAlbumPath, t]);
+  const { isPickingFolder, pickAlbumFolder } = usePhotoAlbumFolderPicker(
+    isLocalAccess && !isAddingAlbum, submitAlbumPath, () => setPathDialogOpen(true),
+    (message) => setNotice({ tone: 'error', message }),
+  );
 
   const handleRefresh = useCallback(async () => {
     try {
@@ -563,6 +548,10 @@ export function PhotoGalleryView() {
       setUploadingPhotoCount(0);
     }
   }, [currentAlbum, isUploadingPhotos, loadPhotos, refreshAlbums, t]);
+
+  const albumDrop = useImageDrop((files) => void handleUploadPhotos(files), {
+    accept: standardPhotoAccept, enabled: canUploadPhotos && !isUploadingPhotos, passthrough: true,
+  });
 
   const handleSortChange = useCallback((nextSort: string) => {
     useAppStore.setState({ photoGallerySort: nextSort, photoScrollTop: 0 });
@@ -723,10 +712,11 @@ export function PhotoGalleryView() {
   }, [isDownloading, selectedPhotoIds, t]);
 
   return (
-    <div className={styles.root}>
+    <div className={styles.root} hidden={hidden}>
       <div className={styles.backdrop} />
       <div
         ref={scrollRef}
+        {...(canUploadPhotos ? albumDrop : {})}
         className={[
           styles.scrollArea,
           !sidebarCollapsed ? styles.scrollAreaWithSidebar : '',
@@ -748,7 +738,10 @@ export function PhotoGalleryView() {
           isUploadingPhotos={isUploadingPhotos}
           uploadingPhotoCount={uploadingPhotoCount}
           mode={toolbarMode}
-          onAddAlbum={handleAddAlbum}
+          isPickingFolder={isPickingFolder}
+          onAddAlbum={pickAlbumFolder}
+          onPhotoTool={(tool) => onPhotoTool(tool, selectedPhotoIds.length === 1
+            ? photoItems.find((photo) => photo.id === selectedPhotoIds[0] && photo.media_type === 'image') : undefined)}
           onUploadPhotos={handleUploadPhotos}
           onRefresh={handleRefresh}
           onMediaTypeChange={handleMediaTypeChange}
@@ -791,6 +784,10 @@ export function PhotoGalleryView() {
           onReconstructVideo={handleReconstructVideo}
         />}
       </div>
+
+      {albumDrop['data-image-drop-active'] && <div className={styles.dropIndicator} aria-hidden="true">
+        {t('photoDropIntoAlbum')}
+      </div>}
 
       <button
         className={[

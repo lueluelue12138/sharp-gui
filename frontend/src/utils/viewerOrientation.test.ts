@@ -9,6 +9,7 @@ import { resolveViewerOrientation } from './viewerOrientation.js';
 import { detectImportedModelOrientation, hasMlSharpPlyHeader } from './importedModelPreview.js';
 import {
   composeViewerModelQuaternion,
+  getBoundsCameraView,
   getReconstructionCameraView,
   getViewerModelLoadKey,
   isViewerLoadCurrent,
@@ -71,6 +72,17 @@ it('edit capability comes from the verified file structure, not format or media 
 });
 
 describe('reconstruction camera framing', () => {
+  it('keeps the camera outside deep ML-Sharp single images without changing video framing', () => {
+    const bounds = new THREE.Box3(new THREE.Vector3(16, -1, -48), new THREE.Vector3(20, 1, -1));
+    const camera = { fov: 50, aspect: 1.5 };
+    const config = { initialPosition: [0, 0, 0] as [number, number, number], minDistance: 0.1, maxDistance: 8 };
+    const image = getBoundsCameraView(bounds, camera, { source: 'gallery', sourceMediaType: 'image' }, 'default', config);
+    const video = getBoundsCameraView(bounds, camera, { source: 'gallery', sourceMediaType: 'video' }, 'default', config);
+    assert.equal(image.mode, 'bounds-default');
+    assert.deepEqual(image.position.toArray(), config.initialPosition);
+    assert.equal(video.mode, 'bounds-centered');
+  });
+
   it('transforms the source camera with the model, preserving input data', () => {
     const original = structuredClone(cameraHint);
     const matrix = new THREE.Matrix4().compose(
