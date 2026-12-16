@@ -16,7 +16,7 @@ from functools import lru_cache
 from pathlib import Path
 from threading import Lock, Thread
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHandler
 from uuid import uuid4
 
@@ -182,9 +182,25 @@ def visual_workflow_dependencies(name):
             'nodes': sorted({node['type'] for node in nodes})}
 
 
-@lru_cache(maxsize=4)
-def comfy_node_info(_url, _interval):
-    return comfy_json('/object_info', timeout=12)
+def workflow_classes(template):
+    return {node['class_type'] for node in template.values()}
+
+
+@lru_cache(maxsize=128)
+def comfy_class_info(_url, _interval, node_type):
+    # The full node catalog evaluates unrelated custom nodes and can block the health check.
+    return comfy_json('/object_info/' + quote(node_type, safe=''), timeout=6)
+
+
+def comfy_node_info(url, interval, node_types):
+    info = {}
+    for node_type in sorted(node_types):
+        info.update(comfy_class_info(url, interval, node_type))
+    return info
+
+
+def spatial_classes():
+    return workflow_classes(workflow_template()) | {'PortraitSharpTrajectoryFrame', 'StringConcatenate'}
 
 
 def missing_inputs(info, template, fields):
@@ -200,8 +216,8 @@ def missing_inputs(info, template, fields):
 
 @lru_cache(maxsize=4)
 def capability(_url, _interval):
-    info = comfy_node_info(_url, _interval)
-    required = {node['class_type'] for node in workflow_template().values()} | {'PortraitSharpTrajectoryFrame'}
+    required = workflow_classes(workflow_template()) | {'PortraitSharpTrajectoryFrame'}
+    info = comfy_node_info(_url, _interval, spatial_classes())
     missing = sorted(required.difference(info))
     missing.extend(missing_inputs(info, workflow_template(), [
         ('7', 'unet_name'), ('8', 'clip_name'), ('9', 'vae_name'), ('10', 'lora_name'), ('219', 'lora_name'),
@@ -213,10 +229,11 @@ def capability(_url, _interval):
 
 
 def edit_capability(url, interval):
-    info = comfy_node_info(url, interval)
     template = edit_workflow_template()
     optimizer = template['179']['class_type']
-    required = {node['class_type'] for node in template.values()} - {optimizer}
+    classes = workflow_classes(template)
+    info = comfy_node_info(url, interval, classes)
+    required = classes - {optimizer}
     missing = sorted(required.difference(info))
     missing.extend(missing_inputs(info, template, [
         ('363', 'unet_name'), ('362', 'clip_name'), ('361', 'vae_name'), ('258', 'lora_name'),
@@ -244,15 +261,16 @@ def status(*, edit=False, extend=False):
         if edit:
             missing, result['optimizer_missing'] = edit_capability(url, interval)
         elif extend:
-            info = comfy_node_info(url, interval)
             template = extend_workflow_template()
-            missing = sorted({node['class_type'] for node in template.values()}.difference(info))
+            classes = workflow_classes(template)
+            info = comfy_node_info(url, interval, classes)
+            missing = sorted(classes.difference(info))
             missing.extend(missing_inputs(info, template, [
                 ('14', 'unet_name'), ('8', 'clip_name'), ('9', 'vae_name'), ('17', 'lora_name'),
             ]))
         else:
             missing = capability(url, interval)
-            result['repair_optimizer_missing'] = repair_optimizer_missing(comfy_node_info(url, interval))
+            result['repair_optimizer_missing'] = repair_optimizer_missing(comfy_node_info(url, interval, spatial_classes()))
     except PortraitError as error:
         code = error.code
         with _comfy_launch_lock:
