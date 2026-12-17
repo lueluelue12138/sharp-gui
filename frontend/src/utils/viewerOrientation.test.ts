@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { PackedSplats } from '@sparkjsdev/spark';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
@@ -13,6 +14,7 @@ import { estimateOpeningView, getLocalBounds, lensFieldOfView, measureShape } fr
 import { createPreviewSchedule } from './viewerRender.js';
 import { createBackgroundPass } from './viewerBackground.js';
 import { createViewerCache } from './viewerCache.js';
+import { decodePreviewPly, parsePreviewPly } from './viewerPly.js';
 import type { SparkRenderer, SplatMesh } from '@sparkjsdev/spark';
 import {
   composeViewerModelQuaternion,
@@ -34,6 +36,85 @@ const cameraHint: ViewerCameraHint = {
   fov_y_degrees: 50, aspect: 16 / 9,
 };
 
+describe('large PLY preview', () => {
+  const names = ['x', 'y', 'z', 'opacity', 'rot_0', 'rot_1', 'rot_2', 'rot_3',
+    'scale_0', 'scale_1', 'scale_2', 'f_dc_0', 'f_dc_1', 'f_dc_2',
+    ...Array.from({ length: 45 }, (_, i) => 'f_rest_' + i)];
+  const stride = names.length * 4;
+  const encode = (s: string) => new TextEncoder().encode(s);
+  const header = (count: number) => ['ply', 'format binary_little_endian 1.0', 'comment vertex payload',
+    'element vertex ' + count, ...names.map(name => 'property float ' + name), 'end_header', ''].join('\r\n');
+
+  it('requires an exact uncompressed fixed stride and declines unexpected metadata and index tables', () => {
+    const h = header(2000000);
+    const size = h.length + 2000000 * stride;
+    assert.equal(parsePreviewPly(encode(h), size)?.count, 2000000);
+    assert.equal(parsePreviewPly(encode(h), size - 1), null);
+    for (const other of [h.replace('binary_little_endian', 'ascii'), h.replace('float x', 'float y'),
+      h.replace('end_header', 'element face 0\r\nend_header'), h.replace('float y', 'uchar y'),
+      h.replace('float x', 'float u'), h.slice(0, -3)]) {
+      assert.equal(parsePreviewPly(encode(other), other.length + 2000000 * stride), null);
+    }
+  });
+
+  it('preserves all attributes across split headers, partial records and out-of-order worker replies', async () => {
+    const count = 131072 + 37;
+    const h = encode(header(count));
+    const data = new Uint8Array(h.length + count * stride);
+    data.set(h);
+    data[h.length] = 5;
+    data[h.length + 131072 * stride] = 8;
+    const stream = new ReadableStream<Uint8Array>({ start(c) {
+      c.enqueue(data.subarray(0, 13));
+      c.enqueue(data.subarray(13, 100003));
+      c.enqueue(data.subarray(100003));
+      c.close();
+    } });
+    const progress: number[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const result = await decodePreviewPly(stream, data.length, new AbortController().signal,
+      event => progress.push(event.loaded), async bytes => {
+        const layout = parsePreviewPly(bytes.subarray(0, 8192), bytes.length)!;
+        const marker = bytes[layout.length];
+        const part = new PackedSplats();
+        part.numSplats = layout.count;
+        for (let level = 0; level < 4; level++) part.ensureSplatsSh(level, layout.count).fill(marker + level);
+        if (layout.count === 131072) await gate;
+        else setTimeout(release, 0);
+        return part;
+      });
+    assert.equal(result?.numSplats, count);
+    assert.deepEqual(progress, [h.length + 37 * stride, data.length]);
+    for (let level = 0; level < 4; level++) {
+      const words = level === 1 ? 2 : 4;
+      const values: Uint32Array = result!.ensureSplatsSh(level, count);
+      assert.equal(values[131072 * words - 1], 5 + level);
+      assert.equal(values[131072 * words], 8 + level);
+      assert.equal(values[count * words - 1], 8 + level);
+    }
+    result?.dispose();
+  });
+
+  it('drops replies after cancellation or decode failure without publishing a partial model', async () => {
+    for (const abort of [true, false]) {
+      const ctrl = new AbortController();
+      const h = encode(header(100));
+      const bytes = new Uint8Array(h.length + 100 * stride);
+      bytes.set(h);
+      let updates = 0;
+      const stream = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(bytes); c.close(); } });
+      const result = await decodePreviewPly(stream, bytes.length, ctrl.signal, () => { updates++; }, async () => {
+        if (!abort) throw new Error('decoder failed');
+        ctrl.abort();
+        return new PackedSplats();
+      });
+      assert.equal(result, null);
+      assert.equal(updates, 0);
+    }
+  });
+});
+
 describe('large scene motion rendering', () => {
   const vertex = `void main() {
     ivec2 orderingCoord = ivec2((gl_InstanceID >> 2) & 4095, gl_InstanceID >> 14);
@@ -50,7 +131,7 @@ describe('large scene motion rendering', () => {
     const renderer = {
       autoClear: true, xr: { isPresenting: false }, domElement: { width: 1920, height: 1080 },
       getRenderTarget: () => null, getPixelRatio: () => 1.5,
-      compile() {}, copyFramebufferToTexture() {},
+      compile() {}, initTexture() {}, copyFramebufferToTexture() {},
       getViewport: (v: THREE.Vector4) => v.copy(viewport),
       setViewport(x: number | THREE.Vector4, y: number, w: number, h: number) {
         if (typeof x === 'number') viewport.set(x, y, w, h);
@@ -122,7 +203,7 @@ describe('large scene motion rendering', () => {
     other.pass.dispose();
   });
 
-  it('enables layering only on slow gestures or performance mode and clears it for noninteractive views', () => {
+  it('prepares on a full first paint, layers the first drag and clears it for noninteractive views', () => {
     const { spark, mesh, camera, scene, draws, pass } = setup();
     const schedule = createPreviewSchedule(spark, pass.select);
     const frame = (t: number, mode = 'balanced', continuous = false) => {
@@ -132,7 +213,8 @@ describe('large scene motion rendering', () => {
       pass.render(scene, camera);
       return draws.length;
     };
-    for (let t = 0; t <= 80; t += 20) assert.equal(frame(t), 1);
+    assert.equal(frame(0), 1);
+    assert.equal(frame(8), 2);
     assert.equal(frame(100), 2);
     assert.equal(spark.maxStdDev, Math.sqrt(8));
     assert.equal(frame(110, 'detail'), 1);

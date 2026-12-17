@@ -5,7 +5,7 @@ import * as THREE from 'three';
 // distance. Otherwise scale the radius cap with sigma during slow motion.
 export function createPreviewSchedule(
   spark: SparkRenderer,
-  selectBackground?: (mesh: SplatMesh | null, camera: THREE.PerspectiveCamera, canMeasure: boolean) => boolean,
+  selectBackground?: (mesh: SplatMesh | null, camera: THREE.PerspectiveCamera, canMeasure: boolean, prepareOnly: boolean) => boolean,
 ) {
   const fullSigma = spark.maxStdDev;
   const fullRadius = spark.maxPixelRadius;
@@ -20,6 +20,7 @@ export function createPreviewSchedule(
   let intervals = 0;
   let busy = false;
   let layered = false;
+  let prepared = false;
   let lastWidth = 0;
   let lastHeight = 0;
 
@@ -36,6 +37,7 @@ export function createPreviewSchedule(
     // end pose so the final image doesn't depend on the last orbit step.
     if (movingUntil && now >= movingUntil && !moved && !swapped && !continuous) {
       model?.updateVersion();
+      prepared = false;
     }
     if (continuous || swapped || resized || now >= movingUntil) {
       motionStart = now;
@@ -54,9 +56,16 @@ export function createPreviewSchedule(
       movingUntil = now + 90;
     }
 
-    const interactive = movingUntil > now && model && model.numSplats >= 750_000;
-    const allowLayers = interactive && (preset === 'performance' || preset === 'balanced');
-    const useLayers = selectBackground?.(allowLayers ? model : null, camera, busy || preset === 'performance') ?? false;
+    const large = model && model.numSplats >= 750_000;
+    const interactive = movingUntil > now && large;
+    const allowLayers = large && !continuous && (preset === 'performance' || preset === 'balanced');
+    if (!allowLayers || swapped || resized) prepared = false;
+    // Prepare the initial pose as soon as the complete sorted set exists.
+    // Waiting for idle misses drags that start on the very first paint.
+    const prepare = !!allowLayers && !prepared && spark.activeSplats === model.numSplats;
+    const useLayers = selectBackground?.(allowLayers && (interactive || prepare) ? model : null, camera,
+      prepare || busy || preset === 'performance', !interactive) ?? false;
+    if (prepare) prepared = true;
     const sigma = useLayers ? fullSigma : interactive && busy && preset === 'balanced' ? 2.42
       : interactive && preset === 'performance' ? 2.27 : fullSigma;
     if (continuous || swapped || moved || version !== (model?.version ?? -1) || resized || layered !== useLayers

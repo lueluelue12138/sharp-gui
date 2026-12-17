@@ -120,7 +120,7 @@ export function createBackgroundPass(spark: SparkRenderer) {
   const position = new THREE.Vector3();
   const rotation = new THREE.Quaternion();
 
-  function select(mesh: SplatMesh | null, camera: THREE.PerspectiveCamera, canMeasure: boolean) {
+  function select(mesh: SplatMesh | null, camera: THREE.PerspectiveCamera, canMeasure: boolean, prepareOnly = false) {
     plan = null;
     if (!mesh || !shader || !geometry.isInstancedBufferGeometry || !spark.sortRadial || !spark.premultipliedAlpha
       || !renderer.autoClear || renderer.xr.isPresenting || renderer.getRenderTarget() || spark.target
@@ -143,8 +143,18 @@ export function createBackgroundPass(spark: SparkRenderer) {
       position.copy(camera.position);
       focal = nextFocal;
       cached = measureBackground(mesh, camera, width, height);
+      if (cached) {
+        const w = Math.ceil(width / cached.divisor);
+        const h = Math.ceil(height / cached.divisor);
+        if (layer.image.width !== w || layer.image.height !== h) {
+          layer.dispose();
+          layer.image = { width: w, height: h };
+          layer.needsUpdate = true;
+          renderer.initTexture(layer);
+        }
+      }
     }
-    plan = cached;
+    if (!prepareOnly) plan = cached;
     return !!plan;
   }
 
@@ -154,13 +164,7 @@ export function createBackgroundPass(spark: SparkRenderer) {
       return;
     }
     const cut = Math.floor(spark.activeSplats * plan.fraction);
-    const w = Math.ceil(width / plan.divisor);
-    const h = Math.ceil(height / plan.divisor);
-    if (layer.image.width !== w || layer.image.height !== h) {
-      layer.dispose();
-      layer.image = { width: w, height: h };
-      layer.needsUpdate = true;
-    }
+    const { width: w, height: h } = layer.image;
     renderer.getViewport(viewport);
     const ratio = renderer.getPixelRatio();
     const before = spark.onBeforeRender;

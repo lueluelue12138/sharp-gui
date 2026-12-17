@@ -15,6 +15,7 @@ import { estimateOpeningView, getLocalBounds, lensFieldOfView } from '@/utils/vi
 import { createPreviewSchedule } from '@/utils/viewerRender';
 import { createBackgroundPass } from '@/utils/viewerBackground';
 import { createViewerCache, modelValidator } from '@/utils/viewerCache';
+import { loadPreviewPly } from '@/utils/viewerPly';
 import { DEFAULT_CAMERA_CONFIG } from '@/utils/camera';
 import {
   applyRevealEffectToMesh,
@@ -704,8 +705,8 @@ export const useViewer = (
         scene.add(sparkRenderer);
         const pass = createBackgroundPass(sparkRenderer);
         background = pass;
-        const shouldRender = createPreviewSchedule(sparkRenderer, (mesh, eye, canMeasure) =>
-          pass.select(viewerRef.current?.orientationMode === 'y-front' ? mesh : null, eye, canMeasure));
+        const shouldRender = createPreviewSchedule(sparkRenderer, (mesh, eye, canMeasure, prepare) =>
+          pass.select(viewerRef.current?.orientationMode === 'y-front' ? mesh : null, eye, canMeasure, prepare));
 
         // Render loop
         renderer.setAnimationLoop(() => {
@@ -1031,6 +1032,7 @@ export const useViewer = (
     }
 
     let cancelled = false;
+    const controller = new AbortController();
     const isCurrentLoad = () => isViewerLoadCurrent({
       cancelled,
       generation: loadGeneration,
@@ -1092,7 +1094,7 @@ export const useViewer = (
           fileType?: SplatFileType;
           paged?: boolean;
         }) => {
-          const handleProgress = (event: ProgressEvent) => {
+          const handleProgress = (event: Pick<ProgressEvent, 'loaded' | 'total'>) => {
             if (!isCurrentLoad() || !Number.isFinite(event.loaded) || event.loaded <= 0) {
               return;
             }
@@ -1116,8 +1118,19 @@ export const useViewer = (
           const validated = cached && tag && await tag;
           const data = validated && cached && validated === await cached.tag ? cached.data : null;
           if (!isCurrentLoad()) throw new DOMException('Cancelled', 'AbortError');
+          let packed = data ? new PackedSplats(data) : null;
+          if (!packed && cacheable && fileType === SplatFileType.PLY && currentModelSize
+            && resolvedOrientation.mode === 'y-front') {
+            // An unfamiliar header or decoder failure falls back to Spark's
+            // normal URL loader. Never retry a superseded request.
+            packed = await loadPreviewPly(url, currentModelSize, controller.signal, handleProgress).catch(() => null);
+            if (!isCurrentLoad()) {
+              packed?.dispose();
+              throw new DOMException('Cancelled', 'AbortError');
+            }
+          }
           const mesh = new SplatMesh({
-            ...(data ? { packedSplats: new PackedSplats(data), splatEncoding: data.splatEncoding } : { url, fileType }),
+            ...(packed ? { packedSplats: packed, splatEncoding: packed.splatEncoding } : { url, fileType }),
             ...(lodEnabled ? { lod: true, nonLod: true } : {}),
             enableLod: lodEnabled && state.lodCompareMode === 'lod',
             lodScale: effectivePreset.lodSplatScale,
@@ -1130,6 +1143,7 @@ export const useViewer = (
           });
           try {
             await mesh.initialized;
+            if (packed) mesh.numSplats = packed.numSplats;
             if (tag) decodedCache.track(mesh, cacheKey, tag);
             return mesh;
           } catch (error) {
@@ -1229,6 +1243,7 @@ export const useViewer = (
     load();
     return () => {
       cancelled = true;
+      controller.abort();
       if (modelLoadGenerationRef.current === loadGeneration) {
         modelLoadGenerationRef.current += 1;
       }
