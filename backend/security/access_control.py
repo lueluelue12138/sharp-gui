@@ -310,7 +310,7 @@ def get_required_access_level(access_config=None):
         return ACCESS_OWNER
     if path == "/api/photo-gallery/cache":
         return ACCESS_OWNER if method != "GET" else ACCESS_UNLOCKED
-    if path.startswith("/api/photo-albums/") and (method == "DELETE" or path.endswith("/scan")):
+    if path.startswith("/api/photo-albums/") and method == "DELETE":
         return ACCESS_OWNER
     if path.startswith("/api/photo-albums/") and path.endswith("/uploads"):
         access_config = access_config or get_access_control_config(persist_missing=False)
@@ -321,7 +321,7 @@ def get_required_access_level(access_config=None):
         parts = path.split("/", 5)
         video_id = parts[3] if len(parts) > 3 else ""
         token = parts[4] if len(parts) > 4 else ""
-        if method == "GET" and verify_video_play_token(video_id, token, access_config):
+        if method == "GET" and not download and verify_video_play_token(video_id, token, access_config):
             return ACCESS_PUBLIC
         return ACCESS_UNLOCKED
     if path.startswith("/api/video-original/"):
@@ -342,6 +342,7 @@ def get_required_access_level(access_config=None):
         "/api/photo-conversions",
         "/api/video-reconstructions",
         "/api/video-reconstructions/upload",
+        "/api/video-reconstructions/materials",
     } or (path.startswith('/api/portrait/') and method == 'POST'):
         access_config = access_config or get_access_control_config(persist_missing=False)
         if not is_access_control_enabled(access_config):

@@ -1,4 +1,8 @@
-import type { Task, TaskStatus } from '@/types';
+import type { ReconstructionPhase, ReconstructionProgress, Task, TaskStatus } from '@/types';
+
+export const RECONSTRUCTION_PHASES: ReconstructionPhase[] = [
+  'prepare', 'restore', 'views', 'features', 'retrieve', 'match', 'map', 'dataset', 'train', 'export', 'project', 'spz',
+];
 
 const ACTIVE_TASK_STATUSES: ReadonlySet<TaskStatus> = new Set([
   'pending',
@@ -12,6 +16,29 @@ export function isActiveTaskStatus(status: TaskStatus | undefined): boolean {
 
 export function hasActiveTask(tasks: Task[]): boolean {
   return tasks.some((task) => isActiveTaskStatus(task.status));
+}
+
+export function reconstructionCounter(progress?: ReconstructionProgress) {
+  if (!progress) return;
+  const values = {
+    views: [progress.prepared_views, progress.planned_views],
+    features: [progress.feature_views, progress.new_views],
+    match: [progress.matching_block, progress.matching_blocks],
+    map: [progress.registered_views, progress.prepared_views],
+    train: [progress.iteration, progress.iterations],
+  };
+  if (!(progress.phase in values)) return;
+  const [current, total] = values[progress.phase as keyof typeof values];
+  if (current == null || !total || current < 0 || current > total) return;
+  return { current, total, percent: Math.floor(100 * current / total) };
+}
+
+export function formatTaskDuration(seconds: number): string {
+  const total = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0;
+  const hours = Math.floor(total / 3600);
+  const mins = Math.floor(total / 60) % 60;
+  return [hours || null, hours ? String(mins).padStart(2, '0') : mins, String(total % 60).padStart(2, '0')]
+    .filter((value) => value !== null).join(':');
 }
 
 export function sourceTask(

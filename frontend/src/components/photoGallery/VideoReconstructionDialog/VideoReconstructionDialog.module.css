@@ -438,8 +438,16 @@
 }
 
 @media (max-width: 520px) {
+  .root {
+    gap: 10px;
+  }
+
   .segmented {
     grid-template-columns: 1fr;
+  }
+
+  .qualityOptions {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .summary strong,
@@ -448,22 +456,37 @@
   }
 
   .actions {
-    flex-direction: column-reverse;
-    align-items: stretch;
+    flex-wrap: wrap-reverse;
+    gap: 6px;
+    justify-content: flex-end;
+    position: sticky;
+    bottom: -28px;
+    padding: 10px 16px 14px;
+    margin: 0 -16px -14px;
+    border-radius: var(--radius-lg);
+    background: rgb(250 250 252 / 91%);
+    backdrop-filter: blur(24px);
+    -webkit-backdrop-filter: blur(24px);
   }
 
   .actionGroup {
-    width: 100%;
-    flex-direction: column-reverse;
-    margin-left: 0;
+    flex: 1 0 auto;
+    gap: 6px;
   }
 
   .actions button {
-    width: 100%;
+    padding-inline: 10px;
+    font-size: 13px;
   }
 
   .customGrid {
     grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 520px) and (prefers-color-scheme: dark) {
+  .actions {
+    background: rgb(40 40 44 / 94%);
   }
 }
 

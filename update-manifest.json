@@ -7,7 +7,7 @@
   },
   "defaultBranch": "main",
   "updateProtocolRevision": 1,
-  "portableRuntimeRevision": 7,
+  "portableRuntimeRevision": 8,
   "updateChangeClasses": {
     "applicationDependencies": [
       "install.bat", "install.sh", "tools/build_portable_package.ps1", "tools/build_portable_release.ps1"
@@ -21,17 +21,17 @@
     "schemaVersion": 1,
     "targets": {
       "cu128-rtx50": {
-        "runtimeRevisions": [6, 7],
+        "runtimeRevisions": [6, 7, 8],
         "pythonMinor": [3, 12],
         "torchVersion": "2.8.0+cu128"
       },
       "cu128-rtx50-video-recon": {
-        "runtimeRevisions": [6, 7],
+        "runtimeRevisions": [8],
         "pythonMinor": [3, 12],
         "torchVersion": "2.8.0+cu128"
       },
       "cu126-mainstream": {
-        "runtimeRevisions": [6, 7],
+        "runtimeRevisions": [6, 7, 8],
         "pythonMinor": [3, 12],
         "torchVersion": "2.8.0+cu126"
       }

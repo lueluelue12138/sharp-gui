@@ -123,7 +123,7 @@ Built on [Apple ml-sharp](https://github.com/apple/ml-sharp). No cloud uploads n
 
 <br>
 
-**🎥 Rebuilt Video Pipeline · Better Quality and Efficiency** — Frame extraction, camera alignment, training, and export have been rebuilt around fixed source-frame planning, COLMAP, and OOOBrush. Compared with the old route, this substantially improves detail and edges while reducing processing time. High retains a 1920-pixel long edge; Extreme retains 3840 pixels with a 12 GB budget. High-quality resolution is not sacrificed for speed. Includes quality presets, alignment checks, source replay, and PLY / SPZ export; asset details show measured reconstruction time, stage timings and training information. The [same-footage quality and timing review (Chinese)](docs/video-reconstruction-quality.md) records the validation scope; runtime varies with footage, settings, and hardware.
+**🎥 Video, photos and reshoots** — Build one Gaussian model from overlapping photos and clips of a static scene with COLMAP and OOOBrush. Extreme trains at source resolution and preserves degree-3 spherical harmonics. Open the task card for camera counts, training speed and a training time estimate. Keep the project data to add more views later and save a separate model. See the [workflow](docs/usage.en.md#photo-and-video-reconstruction) and [benchmark notes in Chinese](docs/video-reconstruction-quality.md).
 
 **✂️ Model Editing** — Open the editor from the asset library or viewer. Clean up splats with rectangle, sphere, and box selections; drag selection boundaries, calibrate the origin and orientation, undo / redo, and save a copy or overwrite the model. See the [editing guide and supported formats (Chinese)](docs/model-editor.md).
 
@@ -160,7 +160,7 @@ No need to install apps on every device. Run Sharp GUI on one computer, and any 
 | Feature                    | Description                                                                                                                                                              |
 | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **📸 Image to 3D**         | Upload a single image; Apple ML-Sharp generates a 3D Gaussian Splatting model. The 2.62 GiB model is pre-downloaded during install.                                          |
-| **🎥 Video 3DGS Reconstruction** | Create static Gaussian Splat models from album or dropped videos using COLMAP + Brush, with quality presets, task stages, thumbnails and source replay. |
+| **🎥 Multi-view 3DGS reconstruction** | Use one clip, photo sets, multiple clips or a mix. Choose files from albums or upload them, add reshoots and export PLY or SPZ. |
 | **🖼️ Modern Workflow**     | Multi-select / drag-and-drop upload, virtualized gallery, in-app original viewer, smart task queue (2s while active, 10s idle), slide-out delete, cancellable jobs.      |
 | **📦 Model Asset Library** | Browse generated and imported models together, with `.ply/.spz/.splat/.rad`, filters, sorting, details metadata, recent models, batch import, and cursor-based incremental loading. |
 | **🗂️ Local Media Gallery** | Configure multiple local/NAS folders as albums, browse and filter photos/videos together, preview and download media, convert photos to 3D, play videos, and start video reconstruction. |

@@ -1,7 +1,9 @@
 import { useCallback, useState, useEffect, useRef } from 'react';
+
 import { useTranslation } from 'react-i18next';
-import { convertPhotosToModels } from '@/api';
+
 import { useAppStore } from '@/store/useAppStore';
+import { convertPhotosToModels } from '@/api';
 import {
   ChevronLeftIcon,
   ChevronRightIcon,
@@ -15,17 +17,20 @@ import {
   VolumeIcon,
   VolumeMutedIcon,
 } from '@/components/common/Icons';
+import { SourceModelBadge } from '@/components/photoGallery/SourceModelBadge';
+import { PhotoToolMenu } from '@/components/photoGallery/PhotoToolMenu';
+import { useGalleryPlayback } from '@/hooks/useGalleryPlayback';
 import {
   createChromeSafePhotoPreviewUrl,
   shouldUseChromeSafePhotoPreview,
 } from '@/utils/ultraHdrPreview';
 import { downloadFile } from '@/utils/fileDownload';
 import { getGallerySourceVideoUrl } from '@/utils/gallery';
-import styles from './ImageViewer.module.css';
+
 import type { PhotoItem } from '@/types';
-import { SourceModelBadge } from '@/components/photoGallery/SourceModelBadge';
-import { PhotoToolMenu } from '@/components/photoGallery/PhotoToolMenu';
 import type { PhotoTool } from '@/types/portrait';
+
+import styles from './ImageViewer.module.css';
 
 const VIDEO_LONG_PRESS_MS = 260;
 const VIDEO_SCRUB_THRESHOLD_PX = 12;
@@ -36,7 +41,7 @@ const VIDEO_FALLBACK_ASPECT_RATIO = 16 / 9;
 const VIDEO_KEYBOARD_SEEK_SECONDS = 5;
 const VIDEO_KEYBOARD_FAST_SEEK_SECONDS = 15;
 const VIDEO_KEYBOARD_VOLUME_STEP = 0.05;
-const VIDEO_AUDIO_SYNC_THRESHOLD_SECONDS = 0.75;
+const VIDEO_SEEK_STEP = 0.05;
 const VIDEO_INLINE_PLAYBACK_ATTRIBUTES = {
   playsInline: true,
   'webkit-playsinline': 'true',
@@ -104,13 +109,8 @@ export function ImageViewer({ onPhotoTool }: { onPhotoTool?: (tool: PhotoTool, p
   const [imageError, setImageError] = useState(false);
   const [chromeSafeImage, setChromeSafeImage] = useState<{ sourceUrl: string; objectUrl: string } | null>(null);
   const [notice, setNotice] = useState<{ tone: 'success' | 'error'; message: string } | null>(null);
-  const [isVideoPlaying, setIsVideoPlaying] = useState(false);
   const [videoDuration, setVideoDuration] = useState(0);
   const [videoCurrentTime, setVideoCurrentTime] = useState(0);
-  const [videoVolume, setVideoVolume] = useState(1);
-  const [videoMuted, setVideoMuted] = useState(false);
-  const [videoError, setVideoError] = useState(false);
-  const [videoAudioError, setVideoAudioError] = useState(false);
   const [isVideoScrubbing, setIsVideoScrubbing] = useState(false);
   const [videoScrubLabel, setVideoScrubLabel] = useState<string | null>(null);
   const [videoControlsVisible, setVideoControlsVisible] = useState(true);
@@ -119,15 +119,15 @@ export function ImageViewer({ onPhotoTool }: { onPhotoTool?: (tool: PhotoTool, p
   const [videoNaturalSize, setVideoNaturalSize] = useState<{ width: number; height: number } | null>(null);
   
   const overlayRef = useRef<HTMLDivElement>(null);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
   const videoStageRef = useRef<HTMLDivElement | null>(null);
   const videoLongPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const videoControlsHideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const videoOrientationLocked = useRef(false);
-  const videoAudioOffsetRef = useRef(0);
-  const videoAudioPlaybackRequestedRef = useRef(false);
-  const videoSeekResumeRef = useRef(false);
+  const timelineRef = useRef<{
+    pointerId: number | null;
+    target: number;
+    started: number;
+  } | null>(null);
   const videoScrubRef = useRef<{
     startX: number;
     startY: number;
@@ -153,10 +153,11 @@ export function ImageViewer({ onPhotoTool }: { onPhotoTool?: (tool: PhotoTool, p
   const isSourceVideoPreview = !previewPhoto
     && Boolean(sourceVideoUrl);
   const isVideoPreview = previewPhoto?.media_type === 'video' || isSourceVideoPreview;
-  const compatibilityAudioUrl = previewPhoto?.media_type === 'video'
-    ? previewPhoto.audio_stream_url ?? null
-    : null;
-  const hasCompatibilityAudio = Boolean(compatibilityAudioUrl) && !videoAudioError;
+  const {
+    videoRef, videoUrl, videoError, isVideoPlaying, isVideoWaiting, playVideo, pauseVideoPlayback,
+    videoVolume, videoMuted, setVideoVolume, setVideoMuted,
+    requestSeek, pendingSeek,
+  } = useGalleryPlayback(previewPhoto, sourceVideoUrl);
   const activeName = previewPhoto?.name ?? previewImage?.source_name ?? previewImage?.name ?? '';
   const rawImageUrl = activePreview && !isVideoPreview
     ? previewPhoto
@@ -210,13 +211,8 @@ export function ImageViewer({ onPhotoTool }: { onPhotoTool?: (tool: PhotoTool, p
       setIsConverting(false);
       setImageError(false);
       setNotice(null);
-      setIsVideoPlaying(false);
       setVideoDuration(0);
       setVideoCurrentTime(0);
-      setVideoVolume(1);
-      setVideoMuted(false);
-      setVideoError(false);
-      setVideoAudioError(false);
       setIsVideoScrubbing(false);
       setVideoScrubLabel(null);
       setVideoControlsVisible(true);
@@ -230,6 +226,9 @@ export function ImageViewer({ onPhotoTool }: { onPhotoTool?: (tool: PhotoTool, p
     return () => {
       releaseVideoOrientationLock();
       document.body.style.overflow = '';
+      timelineRef.current = null;
+      videoScrubRef.current = null;
+      if (videoLongPressTimer.current) window.clearTimeout(videoLongPressTimer.current);
     };
   }, [activePreview, releaseVideoOrientationLock]);
 
@@ -245,34 +244,6 @@ export function ImageViewer({ onPhotoTool }: { onPhotoTool?: (tool: PhotoTool, p
     return () => window.cancelAnimationFrame(frame);
   }, [activePreview]);
 
-
-  useEffect(() => {
-    const video = videoRef.current;
-    const audio = audioRef.current;
-    if (!video || !isVideoPreview) {
-      return;
-    }
-
-    video.volume = videoVolume;
-    video.muted = hasCompatibilityAudio || videoMuted;
-    if (audio) {
-      audio.volume = videoVolume;
-      audio.muted = videoMuted;
-    }
-  }, [hasCompatibilityAudio, isVideoPreview, videoMuted, videoVolume]);
-
-  useEffect(() => {
-    const audio = audioRef.current;
-    videoAudioPlaybackRequestedRef.current = false;
-    return () => {
-      videoAudioPlaybackRequestedRef.current = false;
-      if (audio) {
-        audio.pause();
-        audio.removeAttribute('src');
-        audio.load();
-      }
-    };
-  }, [compatibilityAudioUrl]);
 
   useEffect(() => {
     const handleFullscreenChange = () => {
@@ -544,137 +515,32 @@ export function ImageViewer({ onPhotoTool }: { onPhotoTool?: (tool: PhotoTool, p
     }
   };
 
-  const stopCompatibilityAudio = useCallback(() => {
-    videoAudioPlaybackRequestedRef.current = false;
-    const audio = audioRef.current;
-    if (!audio) {
-      return;
-    }
-    audio.pause();
-    audio.removeAttribute('src');
-    audio.load();
-  }, []);
-
-  const fallbackToNativeVideoAudio = useCallback(() => {
-    if (!videoAudioPlaybackRequestedRef.current) {
-      return;
-    }
-
-    videoAudioPlaybackRequestedRef.current = false;
-    setVideoAudioError(true);
-    const video = videoRef.current;
-    if (!video) {
-      setIsVideoPlaying(false);
-      return;
-    }
-
-    video.muted = videoMuted;
-    void video.play()
-      .then(() => setIsVideoPlaying(true))
-      .catch(() => {
-        setIsVideoPlaying(false);
-        setVideoError(true);
-      });
-  }, [videoMuted]);
-
-  const playVideoAt = useCallback((targetTime: number) => {
-    const video = videoRef.current;
-    if (!video || videoError) {
-      return;
-    }
-
-    const duration = Number.isFinite(video.duration) ? video.duration : videoDuration;
-    const nextTime = clampTime(targetTime, duration);
-    video.currentTime = nextTime;
-    setVideoCurrentTime(nextTime);
-
-    const audio = audioRef.current;
-    if (hasCompatibilityAudio && compatibilityAudioUrl && audio) {
-      video.pause();
-      videoAudioOffsetRef.current = nextTime;
-      videoAudioPlaybackRequestedRef.current = true;
-      const separator = compatibilityAudioUrl.includes('?') ? '&' : '?';
-      audio.pause();
-      audio.src = `${compatibilityAudioUrl}${separator}start=${nextTime.toFixed(3)}&_=${Date.now()}`;
-      audio.currentTime = 0;
-      audio.volume = videoVolume;
-      audio.muted = videoMuted;
-      audio.load();
-      setIsVideoPlaying(true);
-      void audio.play().catch(() => fallbackToNativeVideoAudio());
-      return;
-    }
-
-    void video.play()
-      .then(() => setIsVideoPlaying(true))
-      .catch(() => setVideoError(true));
-  }, [
-    compatibilityAudioUrl,
-    fallbackToNativeVideoAudio,
-    hasCompatibilityAudio,
-    videoDuration,
-    videoError,
-    videoMuted,
-    videoVolume,
-  ]);
-
-  const pauseVideoPlayback = useCallback(() => {
-    videoRef.current?.pause();
-    stopCompatibilityAudio();
-    setIsVideoPlaying(false);
-  }, [stopCompatibilityAudio]);
-
   const handleVideoTogglePlay = useCallback(() => {
-    const video = videoRef.current;
-    if (!video || videoError) {
-      return;
-    }
+    if (videoError) return;
+    if (isVideoPlaying) pauseVideoPlayback();
+    else playVideo();
+  }, [isVideoPlaying, pauseVideoPlayback, playVideo, videoError]);
 
-    if (isVideoPlaying || videoAudioPlaybackRequestedRef.current) {
-      pauseVideoPlayback();
-    } else {
-      playVideoAt(video.currentTime);
-    }
-  }, [isVideoPlaying, pauseVideoPlayback, playVideoAt, videoError]);
+  const seekVideo = useCallback((time: number, immediate = false) => {
+    if (!videoDuration || videoError) return;
+    const target = clampTime(time, videoDuration);
+    requestSeek(target, immediate);
+    setVideoCurrentTime(target);
+    revealVideoControls();
+  }, [requestSeek, revealVideoControls, videoDuration, videoError]);
 
   const handleVideoSkip = useCallback((seconds: number) => {
     const video = videoRef.current;
-    if (!video || videoError) {
-      return;
-    }
-
-    const duration = Number.isFinite(video.duration) ? video.duration : videoDuration;
-    const nextTime = clampTime(video.currentTime + seconds, duration);
-    const shouldResume = isVideoPlaying || videoAudioPlaybackRequestedRef.current;
-    if (hasCompatibilityAudio) {
-      stopCompatibilityAudio();
-    }
-    video.currentTime = nextTime;
-    setVideoCurrentTime(nextTime);
-    if (shouldResume) {
-      playVideoAt(nextTime);
-    }
-    revealVideoControls();
-  }, [
-    hasCompatibilityAudio,
-    isVideoPlaying,
-    playVideoAt,
-    revealVideoControls,
-    stopCompatibilityAudio,
-    videoDuration,
-    videoError,
-  ]);
+    if (video) seekVideo((pendingSeek.current ?? video.currentTime) + seconds);
+  }, [pendingSeek, seekVideo, videoRef]);
 
   const handleVideoVolumeStep = useCallback((delta: number) => {
-    const video = videoRef.current;
-    const currentVolume = video && !hasCompatibilityAudio
-      ? (video.muted ? 0 : video.volume)
-      : (videoMuted ? 0 : videoVolume);
+    const currentVolume = videoMuted ? 0 : videoVolume;
     const nextVolume = clampVolume(currentVolume + delta);
     setVideoVolume(nextVolume);
     setVideoMuted(nextVolume === 0);
     revealVideoControls();
-  }, [hasCompatibilityAudio, revealVideoControls, videoMuted, videoVolume]);
+  }, [revealVideoControls, setVideoMuted, setVideoVolume, videoMuted, videoVolume]);
 
   const isCurrentVideoLandscape = useCallback(() => {
     const video = videoRef.current;
@@ -687,7 +553,7 @@ export function ImageViewer({ onPhotoTool }: { onPhotoTool?: (tool: PhotoTool, p
     }
 
     return isLandscapeVideo;
-  }, [isLandscapeVideo, previewPhoto?.height, previewPhoto?.width]);
+  }, [isLandscapeVideo, previewPhoto?.height, previewPhoto?.width, videoRef]);
 
   const handleVideoFullscreen = useCallback(async () => {
     const target = videoStageRef.current;
@@ -886,35 +752,41 @@ export function ImageViewer({ onPhotoTool }: { onPhotoTool?: (tool: PhotoTool, p
     }
   };
 
-  const handleVideoTimeChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+  const startTimelineSeek = (pointerId: number | null) => {
     const video = videoRef.current;
-    if (!video || !videoDuration) {
-      return;
-    }
-
-    const nextTime = Number(event.target.value);
-    video.currentTime = nextTime;
-    setVideoCurrentTime(nextTime);
-    revealVideoControls();
+    if (!video || !videoDuration || timelineRef.current) return;
+    timelineRef.current = { pointerId, target: pendingSeek.current ?? video.currentTime, started: performance.now() };
+    setIsVideoScrubbing(true);
   };
 
-  const handleVideoSeekStart = () => {
-    if (videoSeekResumeRef.current) {
+  const previewTimelineSeek = (time: number) => {
+    const current = timelineRef.current;
+    if (!current) {
+      // Assistive technology may change the range without a pointer or key event.
+      seekVideo(time);
       return;
     }
-    videoSeekResumeRef.current = isVideoPlaying || videoAudioPlaybackRequestedRef.current;
-    if (videoSeekResumeRef.current) {
-      pauseVideoPlayback();
-    }
+    current.target = time;
+    setVideoCurrentTime(time);
+    setVideoScrubLabel(formatVideoTime(time));
   };
 
-  const handleVideoSeekCommit = () => {
-    const shouldResume = videoSeekResumeRef.current;
-    videoSeekResumeRef.current = false;
-    const video = videoRef.current;
-    if (shouldResume && video) {
-      playVideoAt(video.currentTime);
-    }
+  const moveTimelinePointer = (event: React.PointerEvent<HTMLInputElement>) => {
+    if (timelineRef.current?.pointerId !== event.pointerId) return;
+    const bounds = event.currentTarget.getBoundingClientRect();
+    const fraction = (event.clientX - bounds.left) / bounds.width;
+    const steps = Math.round(fraction * videoDuration / VIDEO_SEEK_STEP);
+    previewTimelineSeek(clampTime(steps * VIDEO_SEEK_STEP, videoDuration));
+  };
+
+  const finishTimelineSeek = (cancelled = false) => {
+    const current = timelineRef.current;
+    if (!current) return;
+    timelineRef.current = null;
+    if (cancelled) setVideoCurrentTime(pendingSeek.current ?? videoRef.current?.currentTime ?? 0);
+    else seekVideo(current.target, performance.now() - current.started >= VIDEO_LONG_PRESS_MS);
+    setIsVideoScrubbing(false);
+    setVideoScrubLabel(null);
   };
 
   const handleVideoVolumeChange = (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -958,7 +830,7 @@ export function ImageViewer({ onPhotoTool }: { onPhotoTool?: (tool: PhotoTool, p
       startY: event.clientY,
       baseTime: video.currentTime,
       targetTime: video.currentTime,
-      wasPlaying: isVideoPlaying || videoAudioPlaybackRequestedRef.current,
+      wasPlaying: isVideoPlaying,
       isTouchLike: true,
       activated: false,
       cancelled: false,
@@ -1023,16 +895,11 @@ export function ImageViewer({ onPhotoTool }: { onPhotoTool?: (tool: PhotoTool, p
       return;
     }
 
-    if (isCancelled || current.cancelled) {
-      // A short move before long-press should be treated as neither tap nor scrub.
-    } else if (current.activated) {
-      video.currentTime = current.targetTime;
-      setVideoCurrentTime(current.targetTime);
-      if (current.wasPlaying) {
-        playVideoAt(current.targetTime);
-      }
-      revealVideoControls();
-    } else {
+    if (current.activated) {
+      if (isCancelled) setVideoCurrentTime(video.currentTime);
+      else seekVideo(current.targetTime, true);
+      if (current.wasPlaying) playVideo();
+    } else if (!isCancelled && !current.cancelled) {
       toggleVideoControls();
     }
 
@@ -1051,9 +918,6 @@ export function ImageViewer({ onPhotoTool }: { onPhotoTool?: (tool: PhotoTool, p
     : null;
   const imageUrl = shouldUseSafePhotoPreview ? chromeSafeImageUrl : rawImageUrl;
   const isWaitingForSafeImage = shouldUseSafePhotoPreview && !chromeSafeImageUrl && !imageError;
-  const videoUrl = isVideoPreview
-    ? previewPhoto?.playback_url ?? previewPhoto?.preview_url ?? sourceVideoUrl
-    : null;
   const photoIndex = previewPhoto
     ? photoItems.findIndex((photo) => photo.id === previewPhoto.id)
     : -1;
@@ -1061,7 +925,7 @@ export function ImageViewer({ onPhotoTool }: { onPhotoTool?: (tool: PhotoTool, p
   const hasNextPhoto = previewPhoto ? photoIndex >= 0 && photoIndex < photoItems.length - 1 : false;
   const videoProgress = videoDuration > 0 ? `${(videoCurrentTime / videoDuration) * 100}%` : '0%';
   const volumeProgress = `${(videoMuted ? 0 : videoVolume) * 100}%`;
-  const videoControlsHidden = !videoControlsVisible && !isVideoScrubbing && !videoError;
+  const videoControlsHidden = !videoControlsVisible && !isVideoScrubbing && !isVideoWaiting && !videoError;
   const mediaMeta = previewPhoto
     ? getPreviewMetaLabel(previewPhoto, t('unknownSize'))
     : isSourceVideoPreview
@@ -1184,98 +1048,35 @@ export function ImageViewer({ onPhotoTool }: { onPhotoTool?: (tool: PhotoTool, p
               event.stopPropagation();
             }}
           >
-            {!isLoaded && !videoError ? <div className={styles.loadingSpinner} /> : null}
+            {(!isLoaded || isVideoWaiting) && !videoError && !isVideoScrubbing
+              ? <div className={styles.loadingSpinner} /> : null}
             <video
+              key={videoUrl}
               ref={videoRef}
               className={[styles.video, isLoaded ? styles.loaded : ''].filter(Boolean).join(' ')}
-              src={videoUrl}
               poster={previewPhoto?.poster_url ?? previewImage?.thumb_url ?? undefined}
               preload="metadata"
               {...VIDEO_INLINE_PLAYBACK_ATTRIBUTES}
               onLoadedMetadata={(event) => {
                 const video = event.currentTarget;
                 setIsLoaded(true);
-                setVideoError(false);
-                setVideoDuration(Number.isFinite(video.duration) ? video.duration : 0);
+                setVideoDuration(Number.isFinite(video.duration) ? video.duration : previewPhoto?.duration ?? 0);
                 setVideoCurrentTime(video.currentTime);
                 setIsLandscapeVideo(video.videoWidth > video.videoHeight);
                 setVideoNaturalSize(video.videoWidth && video.videoHeight
                   ? { width: video.videoWidth, height: video.videoHeight }
                   : null);
               }}
+              onDurationChange={(event) => {
+                const duration = event.currentTarget.duration;
+                if (Number.isFinite(duration) && duration > 0) setVideoDuration(duration);
+              }}
               onTimeUpdate={(event) => {
-                if (!hasCompatibilityAudio) {
+                if (pendingSeek.current === null && !timelineRef.current && !videoScrubRef.current?.activated) {
                   setVideoCurrentTime(event.currentTarget.currentTime);
                 }
               }}
-              onPlay={() => {
-                if (!hasCompatibilityAudio) {
-                  setIsVideoPlaying(true);
-                }
-              }}
-              onPause={() => {
-                if (!hasCompatibilityAudio) {
-                  setIsVideoPlaying(false);
-                }
-              }}
-              onVolumeChange={(event) => {
-                setVideoVolume(event.currentTarget.volume);
-                if (!hasCompatibilityAudio) {
-                  setVideoMuted(event.currentTarget.muted);
-                }
-              }}
-              onError={() => {
-                setIsLoaded(true);
-                setVideoError(true);
-                setIsVideoPlaying(false);
-              }}
-            >
-              <source src={videoUrl} type={previewPhoto?.mime_type ?? undefined} />
-            </video>
-            {compatibilityAudioUrl && !videoAudioError ? (
-              <audio
-                ref={audioRef}
-                preload="none"
-                onPlaying={(event) => {
-                  if (!videoAudioPlaybackRequestedRef.current) {
-                    return;
-                  }
-                  const video = videoRef.current;
-                  if (!video) {
-                    return;
-                  }
-                  const expectedTime = videoAudioOffsetRef.current + event.currentTarget.currentTime;
-                  video.currentTime = clampTime(expectedTime, videoDuration);
-                  video.muted = true;
-                  void video.play().catch(() => setVideoError(true));
-                  setIsVideoPlaying(true);
-                }}
-                onTimeUpdate={(event) => {
-                  if (!videoAudioPlaybackRequestedRef.current) {
-                    return;
-                  }
-                  const expectedTime = clampTime(
-                    videoAudioOffsetRef.current + event.currentTarget.currentTime,
-                    videoDuration,
-                  );
-                  const video = videoRef.current;
-                  setVideoCurrentTime(expectedTime);
-                  if (
-                    video
-                    && !video.seeking
-                    && Math.abs(video.currentTime - expectedTime) > VIDEO_AUDIO_SYNC_THRESHOLD_SECONDS
-                  ) {
-                    video.currentTime = expectedTime;
-                  }
-                }}
-                onEnded={() => {
-                  videoAudioPlaybackRequestedRef.current = false;
-                  videoRef.current?.pause();
-                  setIsVideoPlaying(false);
-                }}
-                onError={fallbackToNativeVideoAudio}
-              />
-            ) : null}
+            />
 
             {videoError ? (
               <div className={styles.videoError}>
@@ -1339,21 +1140,37 @@ export function ImageViewer({ onPhotoTool }: { onPhotoTool?: (tool: PhotoTool, p
                   type="range"
                   min="0"
                   max={videoDuration || 0}
-                  step="0.05"
+                  step={VIDEO_SEEK_STEP}
                   value={Math.min(videoCurrentTime, videoDuration || 0)}
                   disabled={!videoDuration || videoError}
                   aria-label={t('photoVideoSeek')}
-                  onChange={handleVideoTimeChange}
-                  onPointerDown={handleVideoSeekStart}
-                  onPointerUp={handleVideoSeekCommit}
-                  onPointerCancel={handleVideoSeekCommit}
-                  onKeyDown={(event) => {
-                    if (!event.repeat) {
-                      handleVideoSeekStart();
+                  onChange={(event) => {
+                    if (timelineRef.current?.pointerId == null) {
+                      previewTimelineSeek(event.currentTarget.valueAsNumber);
                     }
                   }}
-                  onKeyUp={handleVideoSeekCommit}
-                  onBlur={handleVideoSeekCommit}
+                  onPointerDown={(event) => {
+                    if (!event.isPrimary || event.button !== 0) return;
+                    event.preventDefault();
+                    event.currentTarget.setPointerCapture(event.pointerId);
+                    startTimelineSeek(event.pointerId);
+                    moveTimelinePointer(event);
+                  }}
+                  onPointerMove={moveTimelinePointer}
+                  onPointerUp={(event) => {
+                    if (timelineRef.current?.pointerId !== event.pointerId) return;
+                    moveTimelinePointer(event);
+                    finishTimelineSeek();
+                  }}
+                  onLostPointerCapture={() => finishTimelineSeek(true)}
+                  onPointerCancel={() => finishTimelineSeek(true)}
+                  onKeyDown={(event) => {
+                    if (['ArrowLeft', 'ArrowRight', 'ArrowDown', 'ArrowUp', 'PageUp', 'PageDown', 'Home', 'End'].includes(event.key)) {
+                      startTimelineSeek(null);
+                    }
+                  }}
+                  onKeyUp={() => finishTimelineSeek()}
+                  onBlur={() => finishTimelineSeek()}
                 />
                 <div className={styles.videoTime}>
                   <span>{formatVideoTime(videoCurrentTime)}</span>

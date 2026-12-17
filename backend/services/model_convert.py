@@ -3,9 +3,13 @@ import math
 import os
 import struct
 import tempfile
+import zlib
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 
 import numpy as np
+from numpy.lib.recfunctions import structured_to_unstructured
 from plyfile import PlyData
 
 SPZ_MAGIC = 1347635022
@@ -91,23 +95,29 @@ def _spz_rotations(vertices):
     return packed.astype('<u4').tobytes()
 
 
-def _spz_spherical_harmonics(vertices, sh_degree):
+def _spz_spherical_harmonics(vertices, sh_degree, *, full_sh_precision=False):
     """将 PLY 的通道优先顺序转换为 SPZ 的系数优先 RGB 顺序并量化。"""
     count = SH_COEFFICIENT_COUNTS[sh_degree]
-    coefficients = _spz_columns(
-        vertices, [f'f_rest_{index}' for index in range(count)], dtype=np.float32,
-    ).reshape(len(vertices), 3, count // 3).transpose(0, 2, 1)
+    # 常规 Brush 导出中这些字段相邻，直接按行读取，避免逐列扫描 45 遍。
+    fields = [f'f_rest_{index}' for index in range(count)]
+    values = structured_to_unstructured(vertices[fields], dtype=np.float32, copy=False)
+    if not np.isfinite(values).all():
+        raise ValueError('PLY gaussian attributes must contain finite values')
+    coefficients = values.reshape(len(vertices), 3, count // 3).transpose(0, 2, 1)
     # 官方 quantizeSH：先舍入至 8 位，再归入 SH1 的 8 或 SH2+ 的 16 大小的桶。
     # https://github.com/nianticlabs/spz/blob/main/src/cc/load-spz.cc
     scaled = np.clip(coefficients, -1.0, 1.0) * np.float32(128.0)
     quantized = np.copysign(np.floor(np.abs(scaled) + 0.5), scaled) + 128.0
+    if full_sh_precision:
+        # 极致重建保留 v3 字节中所有有效位，不再为 gzip 压缩率牺牲视角相关颜色。
+        return np.clip(quantized, 0, 255).astype(np.uint8).tobytes()
     bucket_sizes = np.full((count // 3, 1), 16, dtype=np.int32)
     bucket_sizes[:3] = 8
     quantized = np.trunc((quantized + bucket_sizes // 2) / bucket_sizes) * bucket_sizes
     return np.clip(quantized, 0, 255).astype(np.uint8).tobytes()
 
 
-def _spz_attribute_chunks(vertices, sh_degree, fractional_bits):
+def _spz_attribute_chunks(vertices, sh_degree, fractional_bits, *, full_sh_precision=False):
     """逐属性分块输出，保持 SPZ 布局且限制百万级模型的临时内存。"""
     attributes = ('positions', 'alphas', 'colors', 'scales', 'rotations')
     if sh_degree:
@@ -142,7 +152,7 @@ def _spz_attribute_chunks(vertices, sh_degree, fractional_bits):
                 yield _spz_rotations(chunk)
                 continue
             else:
-                yield _spz_spherical_harmonics(chunk, sh_degree)
+                yield _spz_spherical_harmonics(chunk, sh_degree, full_sh_precision=full_sh_precision)
                 continue
             yield encoded.tobytes()
 
@@ -162,7 +172,35 @@ def _spz_position_precision(vertices):
     return bits
 
 
-def ply_to_spz(ply_path, spz_path=None, fractional_bits=None):
+def _deflate_spz_block(payload):
+    """独立压缩一块，在字节边界停下，不写流结束标记。"""
+    block = zlib.compressobj(level=6, wbits=-zlib.MAX_WBITS)
+    return block.compress(payload) + block.flush(zlib.Z_SYNC_FLUSH)
+
+
+def _write_parallel_spz(stream, header, chunks):
+    """多个线程压缩，主线程按属性顺序写成单个 gzip 成员，兼容只读取首个成员的解码器。"""
+    # RFC 1952 固定头，无文件名，mtime 为零。所有块共享一份 CRC 和未压缩长度。
+    stream.write(bytes.fromhex('1f8b 08 00 00000000 00 ff'))
+    stream.write(_deflate_spz_block(header))
+    crc = zlib.crc32(header)
+    size = len(header)
+    workers = min(4, os.cpu_count() or 1)
+    pending = deque()
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='spz') as pool:
+        for payload in chunks:
+            if len(pending) == workers:
+                stream.write(pending.popleft().result())
+            pending.append(pool.submit(_deflate_spz_block, payload))
+            crc = zlib.crc32(payload, crc)
+            size += len(payload)
+        for block in pending:
+            stream.write(block.result())
+    stream.write(zlib.compressobj(wbits=-zlib.MAX_WBITS).flush(zlib.Z_FINISH))
+    stream.write(struct.pack('<II', crc, size & 0xFFFFFFFF))
+
+
+def ply_to_spz(ply_path, spz_path=None, fractional_bits=None, *, full_sh_precision=False):
     """将 PLY 高斯泼溅模型转换为保留 SH0–SH3 的 SPZ 格式（Niantic v3）。"""
     plydata = PlyData.read(ply_path)
     vertices = plydata['vertex'].data
@@ -183,10 +221,16 @@ def ply_to_spz(ply_path, spz_path=None, fractional_bits=None):
             dir=os.path.dirname(os.path.abspath(spz_path)), delete=False,
         ) as temporary:
             temporary_path = temporary.name
-            with gzip.GzipFile(filename='', fileobj=temporary, mode='wb', compresslevel=6, mtime=0) as compressed:
-                compressed.write(header)
-                for payload in _spz_attribute_chunks(vertices, sh_degree, fractional_bits):
-                    compressed.write(payload)
+            chunks = _spz_attribute_chunks(
+                vertices, sh_degree, fractional_bits, full_sh_precision=full_sh_precision,
+            )
+            if len(vertices) > SPZ_CHUNK_POINTS:
+                _write_parallel_spz(temporary, header, chunks)
+            else:
+                with gzip.GzipFile(filename='', fileobj=temporary, mode='wb', compresslevel=6, mtime=0) as compressed:
+                    compressed.write(header)
+                    for payload in chunks:
+                        compressed.write(payload)
         os.replace(temporary_path, spz_path)
         temporary_path = None
     finally:

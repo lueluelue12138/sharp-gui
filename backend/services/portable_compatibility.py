@@ -39,8 +39,9 @@ def compatible(base_dir, metadata, policy):
         return False
     if metadata.get('target') == 'cu128-rtx50-video-recon':
         root = Path(base_dir)
+        brush_release = 'ooo-v1.2.0' if revision >= 8 else 'ooo-v1.0.0'
         if not all((root / relative).is_file() for relative in (
-                '.sharp-gui-tools/brush/ooo-v1.0.0/brush-cli.exe',
+                f'.sharp-gui-tools/brush/{brush_release}/brush-cli.exe',
                 '.sharp-gui-tools/colmap/bin/colmap.exe', 'tools/ffmpeg/bin/ffmpeg.exe')):
             return False
     return True

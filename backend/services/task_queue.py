@@ -6,9 +6,10 @@ import time
 import traceback
 import uuid
 from contextlib import contextmanager
+from functools import partial
 
 from backend import runtime
-from backend.services import model_gallery, model_generation, video_reconstruction
+from backend.services import model_gallery, model_generation, reconstruction_progress, video_reconstruction
 from backend.services.model_convert import ply_to_spz
 from backend.services.model_orientation import VIEWER_ORIENTATION_DEFAULT
 from backend.services.workspace_lock import WorkspaceInstanceLock
@@ -36,6 +37,7 @@ class TaskManager:
         self.sharp_device_selector = sharp_device_selector or runtime.select_sharp_device
         self.sharp_command_resolver = sharp_command_resolver or runtime.resolve_sharp_command
         self.spz_converter = spz_converter or ply_to_spz
+        self.extreme_spz_converter = spz_converter or partial(ply_to_spz, full_sh_precision=True)
         self.verbose_log = verbose_log or runtime.verbose_log
         self.cleanup_interval = cleanup_interval
         self.retention_seconds = retention_seconds
@@ -188,6 +190,12 @@ class TaskManager:
     def list_tasks(self):
         with self.task_lock:
             tasks = [self._public_task(task) for task in self.task_status.values()]
+        ahead = sum(task["status"] in ("running", "processing") for task in tasks)
+        for task in tasks:
+            if task["status"] == "pending":
+                if task.get('kind') == video_reconstruction.TASK_KIND_VIDEO_3DGS:
+                    task['jobs_ahead'] = ahead
+                ahead += 1
         tasks.sort(key=lambda x: x["created_at"], reverse=True)
         has_active = any(t["status"] in ("pending", "running", "processing") for t in tasks)
         return tasks, has_active
@@ -213,9 +221,12 @@ class TaskManager:
                 )
             else:
                 return {"success": False, "error": f"Task already {task['status']}"}, 400
+            reconstruction_progress.finish(task)
 
         self._update_image_metadata_status(task_id, "cancelled")
         if cancelled_immediately:
+            if task.get('kind') == video_reconstruction.TASK_KIND_VIDEO_3DGS:
+                video_reconstruction.cleanup_pending_task(self.paths, task)
             return {"success": True, "message": "Task cancelled"}, 200
 
         # Terminate outside the lock so a slow kill never blocks status reads.
@@ -235,16 +246,21 @@ class TaskManager:
         """定期清理已完成的旧任务，防止内存泄漏。"""
         while True:
             time.sleep(self.cleanup_interval)
-            cutoff = time.time() - self.retention_seconds
-            with self.task_lock:
-                old_ids = [
-                    task_id for task_id, task in self.task_status.items()
-                    if task["created_at"] < cutoff and task["status"] in ("completed", "failed", "cancelled")
-                ]
-                for task_id in old_ids:
-                    del self.task_status[task_id]
-                if old_ids:
-                    print(f"🧹 Cleaned up {len(old_ids)} old tasks")
+            removed = self._expire_tasks(time.time() - self.retention_seconds)
+            if removed:
+                print(f"🧹 Cleaned up {removed} old tasks")
+
+    def _expire_tasks(self, cutoff):
+        """从终态开始保留详情，长时间排队和训练不能消耗完成后的查看时间。"""
+        with self.task_lock:
+            old_ids = [
+                task_id for task_id, task in self.task_status.items()
+                if task['status'] in ('completed', 'failed', 'cancelled')
+                and (task.get('_finished_at') or task.get('completed_at') or task['created_at']) < cutoff
+            ]
+            for task_id in old_ids:
+                del self.task_status[task_id]
+            return len(old_ids)
 
     def worker(self):
         """后台工作线程，持续处理队列中的任务。"""
@@ -263,8 +279,6 @@ class TaskManager:
                 input_filename = task.get("input_filename") or os.path.basename(task.get("input_path", ""))
                 kind = task.get("kind") or TASK_KIND_IMAGE_SHARP
 
-            print(f"🔄 Processing task {task_id}: {filename}")
-            with self.task_lock:
                 now = time.time()
                 self.task_status[task_id]["status"] = "processing"
                 self.task_status[task_id]["progress"] = None
@@ -273,6 +287,7 @@ class TaskManager:
                 self.task_status[task_id]["stage_started_at"] = now
                 model_generation.start_generation(self.task_status[task_id])
 
+            print(f"🔄 Processing task {task_id}: {filename}")
             if kind == video_reconstruction.TASK_KIND_VIDEO_3DGS:
                 video_reconstruction.run_video_reconstruction_task(self, task_id, task)
                 self.task_queue.task_done()
@@ -399,6 +414,9 @@ class TaskManager:
             "kind",
             "source_media_id",
             "source_name",
+            "source_count",
+            "source_media_type",
+            "parent_model_id",
             "mode",
             "quality",
             "custom_options",
@@ -418,7 +436,14 @@ class TaskManager:
         if isinstance(details, dict):
             safe_details = {}
             if isinstance(details.get("warnings"), list):
-                safe_details["warnings"] = details["warnings"]
+                safe_details["warnings"] = [
+                    {'code': item.get('code'), 'message': self._sanitize_public_text(task, item.get('message'))}
+                    for item in details["warnings"] if isinstance(item, dict)
+                ]
+            if task.get('kind') == video_reconstruction.TASK_KIND_VIDEO_3DGS:
+                snapshot = reconstruction_progress.public_snapshot(task)
+                if snapshot:
+                    safe_details['reconstruction'] = snapshot
             public["details"] = safe_details
 
         return {key: value for key, value in public.items() if value is not None}

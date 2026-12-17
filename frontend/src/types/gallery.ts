@@ -21,6 +21,7 @@ export interface GalleryItem {
   viewer_camera?: ViewerCameraHint | null;
   viewer_transform?: ViewerTransformState | null;
   source_media_id?: string | null;
+  source_count?: number | null;
   source_name?: string | null;
   source_video_url?: string | null;
   created_at?: string | null;

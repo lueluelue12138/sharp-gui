@@ -226,6 +226,15 @@
   grid-template-columns: repeat(5, minmax(0, 1fr));
 }
 
+.reshoot {
+  padding: 0 18px 14px;
+}
+
+.reshoot button {
+  width: 100%;
+  color: var(--accent-blue);
+}
+
 .actions button:hover:not(:disabled),
 .actions button:focus-visible {
   color: var(--text-primary);

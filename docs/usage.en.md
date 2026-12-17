@@ -67,7 +67,7 @@ Check dependencies in Settings > Video Reconstruction. **Brush** trains the mode
 
 1. **Select a video** - Choose one album video or drop one video into the model view, model list or Generate New entry.
 2. **Choose quality** - Brush custom settings expose frame count, iterations, an actual long-edge pixel cap and matching method.
-3. **Reconstruct** - After extraction and alignment, training requires at least 8 registered frames and a 50% registration rate. Poor alignment triggers one retry with denser sampling or broader matching; if it still fails, recapture or split the clip. Before Brush training, images and camera intrinsics are undistorted together, and camera poses and sparse points are rotated to share a consistent up direction.
+3. **Track progress** — Open the reconstruction card in the queue. You can see the active stage, overall progress, view counts and stage durations. During training, the card shows recent speed, the Gaussian count and estimated time left in training. Export time is excluded. Closing the panel leaves the job running.
 4. **View the result** - Open the gallery model, replay the source, or download PLY/SPZ. New SPZ exports retain higher-order spherical harmonics; old SH0 files require conversion from their original PLY to restore those coefficients.
 
 Brush presets:
@@ -76,10 +76,10 @@ Brush presets:
 | --- | ---: | --- |
 | Preview | 8,000 | 1600 pixels |
 | High | 15,000 | 1920 pixels |
-| Extreme | 30,000 | Adjusted to VRAM budget |
+| Extreme | 30,000 | Source dimensions with the pinned runtime |
 | Custom | 1,000–80,000 | 640–3840 pixels |
 
-Preview, High and Extreme initially sample about 6 / 8 / 12 frames per second, with 1200 / 1600 / 3200 pixel camera registration caps and 4096 / 8192 / 16384 feature budgets. These correspond to OOOSplat's Fast, Balanced and High recipes. High retains a 1920 pixel training cap; Extreme retains 3840 pixels with a 12 GB budget. Denser candidate pools use about 9 / 12 / 15 frames per second and preserve the initial list. Unknown source frame counts fall back to time sampling. See the [quality validation record](video-reconstruction-quality.md) for the same-video comparison and its limits.
+The presets sample about 6, 8 and 12 frames per second with a cap of 1,200 frames per clip. Camera alignment uses long edges up to 1200, 1600 and 3200 pixels. Training uses native camera intrinsics and lens distortion. A single clip requires at least 8 registered frames, 50% coverage and a nonempty sparse cloud. The pipeline can retry once with more frames or broader matching. When source frame counts are missing, sampling uses timestamps. See the [benchmark notes](video-reconstruction-quality.md).
 
 - **Long videos**: start with Custom at 600 frames / 15k / 1920 pixels / sequential matching. More frames increase geometry and training cost. Exhaustive matching is limited to 450 frames.
 - **Modes**: Auto and Environment keep the full reconstruction. Only Object crops around the subject, which may remove surrounding geometry; automatic foreground masks are not provided.
@@ -87,7 +87,22 @@ Preview, High and Extreme initially sample about 6 / 8 / 12 frames per second, w
 - **Diagnostics**: a compact report remains in the model sidecar. Keep intermediate files to inspect frames, poses and training files, including the original PLY before object cropping.
 - **Initial view**: new Brush models preserve a registered camera viewpoint, keeping the subject visible when distant splats pull the bounding-box center away.
 - **Validation scope**: synthetic workflow tests and a complete local reconstruction of a nonsensitive video have passed, including PLY renders and SPZ viewer validation. Quality depends on the footage. Runtime depends on camera alignment and scene size, and extra iterations cannot recover missing views.
-- **Scope**: one video per static 3DGS task. Joint multi-image reconstruction has not been integrated.
+## Photo and video reconstruction
+
+1. Choose **Photo & video reconstruction** in the sidebar. Add photos and clips of one static scene, or select album items and choose **Build one model**. Dropping only photos in the regular generation area still creates separate spatial photos.
+2. Start with automatic matching. Choose filename order for ordered sequences or exhaustive matching for small sets of up to 450 photos. Aim for 30 or more sharp, overlapping views. Walk around the subject at different heights. Transparency in photos can mask the background.
+3. Choose **Extreme** for detail. One batch accepts up to 1,200 files, 16 videos, 10 GB in total, 128 MB per image, 4 GB per clip and 2,400 new views after frame extraction. Use JPG, PNG, WebP or a supported video format.
+4. **Keep data for reshoots** is on by default. The working images, matching database, cameras and sparse points may use several GB. This setting is independent of keeping intermediate files. Deleting the model removes its reshoot data.
+
+With **Extreme**, **Auto** and reshoot data enabled, reliable orbits around a subject trigger a check for unusually large Gaussians that can cause sudden darkening during movement. When needed, the exporter reduces their opacity, keeps the point count and spherical harmonics intact, and saves an extra `raw.ply` in the private reshoot folder. This uses about one additional model's worth of space. **Environment** keeps the original export for scenes with distant backgrounds or large areas of sky.
+
+**Extreme** preserves all eight available bits of each higher-order spherical harmonic coefficient in SPZ files. This reduces color errors as the viewpoint changes and usually produces larger files. Use PLY for unquantized precision.
+
+### Add detail with a reshoot
+
+Choose **Add detail with a reshoot** in the model's asset details, or **Add to an existing model** in the multi-view dialog. Start with views that overlap the earlier capture, then move closer to the area that needs detail. Keep lighting and the scene stable. Share intrinsics only for the same lens, focal length and image dimensions.
+
+A saved project continues from its registered poses and Gaussians. Older models with only a source video are rebuilt jointly with the new material. The output is a separate model. Duplicate files are skipped and a job with no aligned new views stops before publishing. Imported PLY or SPZ files alone lack the capture data needed for reshoots.
 
 ## Export & Share
 

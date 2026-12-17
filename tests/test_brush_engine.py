@@ -373,9 +373,9 @@ def test_invalid_gaussian_export_is_rejected(tmp_path, failure):
 
 def test_windows_official_release_is_locked_and_other_platforms_are_explicit():
     locked = install_brush.resolve_release('Windows', 'AMD64')
-    assert locked['url'] == 'https://github.com/ooolabdev/OOOBrush/releases/download/ooo-v1.0.0/OOOBrush-x86_64-pc-windows-msvc.zip'
-    assert locked['archive_sha256'] == '2d02edd7bfe1f7a4b665b34b73c4dfb80a5464c543195c0380980754103b5301'
-    assert locked['binary_sha256'] == 'f65bba1c7fcbdbb13e9299897ecb885f90f30555bee9452a526e372eacf338df'
+    assert locked['url'] == 'https://github.com/ooolabdev/OOOBrush/releases/download/ooo-v1.2.0/OOOBrush-x86_64-pc-windows-msvc.zip'
+    assert locked['archive_sha256'] == '7ef66f2109c0f2df4e1411dd6c2bd4ef85a68805a0ed2fc42301cf9b2f841a8a'
+    assert locked['binary_sha256'] == 'e82018b4c4075117b7222ad48e7ff837bb386ae9966b785e1cc7b88dfcf62ab4'
     with pytest.raises(RuntimeError, match='supports'):
         install_brush.resolve_release('Windows', 'arm64')
 

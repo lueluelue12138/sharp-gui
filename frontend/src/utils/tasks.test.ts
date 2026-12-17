@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import {
+  formatTaskDuration,
   hasActiveTask,
+  reconstructionCounter,
   reconcileTaskSnapshot,
   sourceTask,
 } from './tasks.js';
@@ -16,6 +18,26 @@ function makeTask(id: string, status: TaskStatus): Task {
     status,
   };
 }
+
+describe('重建详情', () => {
+  it('能显示超过一小时的用时并限制负数', () => {
+    assert.equal(formatTaskDuration(5), '0:05');
+    assert.equal(formatTaskDuration(3661.8), '1:01:01');
+    assert.equal(formatTaskDuration(-10), '0:00');
+  });
+
+  it('只显示当前阶段真实上报的计数', () => {
+    const sample = { elapsed_seconds: 51, phase_seconds: {}, quiet_seconds: 1,
+      registered_views: 180, prepared_views: 270, iteration: 6100, iterations: 30000 };
+    assert.deepEqual(reconstructionCounter({ ...sample, phase: 'map' }),
+      { current: 180, total: 270, percent: 66 });
+    assert.deepEqual(reconstructionCounter({ ...sample, phase: 'train' }),
+      { current: 6100, total: 30000, percent: 20 });
+    assert.equal(reconstructionCounter({ ...sample, phase: 'spz' }), undefined);
+    assert.equal(reconstructionCounter({ ...sample, phase: 'match' }), undefined);
+    assert.equal(reconstructionCounter({ ...sample, phase: 'train', iterations: 1000 }), undefined);
+  });
+});
 
 describe('reconcileTaskSnapshot', () => {
   it('accepts an authoritative server snapshot when local tasks did not change', () => {

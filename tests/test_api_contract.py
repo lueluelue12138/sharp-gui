@@ -48,7 +48,7 @@ def test_core_read_apis_return_expected_shapes(client, app):
     assert settings_payload["model_format"] == "spz"
     assert settings_payload["server_instance_id"] == app.config["SERVER_INSTANCE_ID"]
     assert settings_payload["workspace_folder"] == paths.workspace_folder
-    assert settings_payload["video_reconstruction"]["default_quality"] == "high"
+    assert settings_payload["video_reconstruction"]["default_quality"] == "extreme"
 
     video_status = client.get("/api/video-reconstructions/status")
     assert video_status.status_code == 200
@@ -383,6 +383,11 @@ def test_photo_album_media_api_lists_videos_and_supports_range(client, app, conf
     assert range_response.status_code == 206
     assert range_response.data == b"0123"
     assert range_response.headers["Content-Type"].startswith("video/x-matroska")
+    assert range_response.headers["Accept-Ranges"] == "bytes"
+    assert client.get(item["playback_url"], headers={"Range": "bytes=-2"}).data == b"89"
+    assert client.get(item["playback_url"], headers={"Range": "bytes=10-"}).status_code == 416
+    stale = client.get(item["playback_url"], headers={"Range": "bytes=2-", "If-Range": '"stale"'})
+    assert stale.status_code == 200 and stale.data == video_path.read_bytes()
 
     download = client.get(item["download_url"])
     assert download.status_code == 200
@@ -481,6 +486,54 @@ def test_mkv_eac3_preview_streams_aac_audio_without_cache(
     assert commands[0][commands[0].index("-f") + 1] == "adts"
     assert commands[0][-1] == "pipe:1"
     assert video_path.read_bytes() == b"original-mkv"
+
+
+def test_gallery_remux_is_only_for_compatible_video_and_releases_cancelled_stream(
+    client, app, config_file, workspace, monkeypatch,
+):
+    album = {"id": "stream", "path": str(workspace)}
+    write_config(config_file, {"workspace_folder": str(workspace), "photo_gallery_roots": [album]})
+    path = workspace / "movie.mkv"
+    path.write_bytes(b"original")
+    meta = photo_meta_from_path(album, str(path))
+    meta.update(duration=500.1, width=1920, height=1080, video_codec="h264", audio_codec="dts")
+    paths = app.config["PATH_CONTEXT"]
+    save_photo_index(paths, {"photos": {meta["id"]: meta}})
+    item = photo_gallery.build_photo_item(paths, meta)
+    url = item["remux_url"]
+    assert url == item["playback_url"] + "?remux=1"
+    assert "remux_url" not in photo_gallery.build_photo_item(paths, dict(meta, audio_codec="aac"))
+    assert "remux_url" not in photo_gallery.build_photo_item(paths, dict(meta, name="movie.mp4"))
+    assert client.get(item["download_url"] + "&remux=1").data == b"original"
+    assert client.get(item["playback_url"], headers={"Range": "bytes=3-"}).data == b"ginal"
+    for start in ("-1", "nan", "inf", "abc", "500.1"):
+        assert client.get(url + "&start=" + start).status_code == 400
+
+    commands = []
+    terminated = []
+
+    def spawn(command, **kwargs):
+        commands.append(command)
+        return SimpleNamespace(
+            stdout=BytesIO(b"x" * 100_000), poll=lambda: None,
+            terminate=lambda: terminated.append(True), wait=lambda timeout: 0,
+        )
+
+    monkeypatch.setattr(photo_gallery, "get_optional_command", lambda name: "ffmpeg")
+    monkeypatch.setattr(photo_gallery_routes.subprocess, "Popen", spawn)
+    assert client.head(url).status_code == 200 and not commands
+    for _ in range(5):
+        response = client.get(url + "&start=125.5", buffered=False)
+        assert response.mimetype == "video/mp4" and "no-store" in response.headers["Cache-Control"]
+        command = commands[-1]
+        assert command[command.index("-ss") + 1] == "125.500"
+        assert command[command.index("-c:v") + 1] == "copy"
+        assert command[command.index("-c:a") + 1] == "aac"
+        assert next(response.response) == b"x" * 65536
+        response.close()
+    assert len(terminated) == 5
+    path.unlink()
+    assert client.get(url).status_code == 404
 
 
 def test_video_reconstruction_api_rejects_invalid_and_missing_dependencies(client, app, config_file, workspace, monkeypatch):

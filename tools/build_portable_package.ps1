@@ -624,8 +624,10 @@ root = Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(root))
 from backend.services.brush_engine import BRUSH_INSTALL_RELATIVE_PATH, BRUSH_VERSION
 from tools.install_brush import _installed_matches, resolve_release, verify_brush_cli
+from tools.install_video_reconstruction import verify_locked_colmap
 
 destination = root / BRUSH_INSTALL_RELATIVE_PATH
+verify_locked_colmap(root / '.sharp-gui-tools' / 'colmap')
 release = resolve_release()
 if not _installed_matches(destination, release):
     raise RuntimeError('Pinned Brush installation is missing or invalid; run python tools/install_brush.py')
@@ -1264,7 +1266,7 @@ $packageInfo | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath "$packageRoot\
 $videoReconNote = if ($includeVideoReconstruction) {
     @"
 - RTX 50 / CUDA 12.8 视频重建运行时
-  - `.sharp-gui-tools\brush\v$($brushRuntime.version)` 中的固定 Brush CLI，默认训练引擎
+  - `.sharp-gui-tools\brush\ooo-v$($brushRuntime.version)` 中的固定 Brush CLI，默认训练引擎
   - Brush 的 INSTALLATION.json 来源与哈希、LICENSE.txt、THIRD_PARTY_NOTICES.txt 和完整 upstream-release 发行物
   - `.sharp-gui-tools\colmap\bin` 中的 COLMAP
   - `tools\ffmpeg\bin` 中的 ffmpeg / ffprobe

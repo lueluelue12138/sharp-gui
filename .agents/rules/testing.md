@@ -55,14 +55,17 @@ python -m pytest -q
 - Brush/COLMAP/FFmpeg 可用时可创建视频任务；缺 Brush 时即使机器仍有旧环境也不得回退。显式旧引擎请求拒绝；保存的旧配置迁移为 Brush。
 - 抽帧/训练分辨率符合长边上限，不放大小图、不隐含二次下采样；配准不足最多补密一次，注册少于 8 帧或配准率低于 50% 时不调用训练，50%～80% 保留警告。
 - 本地相册视频创建任务：只接受 video media id，拒绝照片 id、未知 id、root 外路径和源视频缺失；响应和 `/api/tasks` 不暴露 `source_video_path`。
-- 拖入视频创建任务：单视频可入队，默认输出名为源视频同名 stem；多个视频或混合图片/视频时前端给出明确提示。
+- 单视频可入队，默认输出名为源视频同名 stem。多段视频或照片加视频进入多视角弹窗，纯照片可选逐张生成或合成一个模型。
+- 多图与补拍覆盖同场景混合输入、方向/遮罩、跨批去重、原位姿与高斯复用、补拍未接入、缺失与篡改、取消、独立删除、工作区路径隔离。进度覆盖阶段、重试、估时、终态冻结和敏感字段过滤，浏览器检查队列详情保持刷新。
 - 成功任务生成 `outputs/<id>.ply`，尽量生成 `.spz`，写入 `.meta.json`，并生成或复用源视频封面缩略图；即使不保留 jobs，sidecar 仍含实际引擎、资源参数、抽帧/注册帧数、配准率和阶段耗时。用含非零高阶系数的模型验证 PLY → SPZ 保留 SH0～SH3。
 - 原视频预览入口通过 `/api/gallery/<id>/source-video` 打开，支持 Range/下载名，且不泄露绝对路径；删除本地相册来源模型不得删除原视频。
 - `auto` / `environment` 模式保留原始 PLY；显式 `object` 才裁剪并保留任务中原始 PLY，清理过度时回退并记录原因。
+- 极致自动环拍的透明度修正须验证副本点数、非目标属性和原始文件不变，直线位移、静止、小模型、异常比例过高及未留存项目时跳过。连续视角需使用同轨迹和同尺度近裁面，对比亮度跳变、重投影残差与遮挡。
+- 单段同向视频还要验证尺度变化、强近景和视野中央保护，多图、混合内参与补拍跳过。覆盖短程训练迭代累计、取消、输出缺失、点数变化及归档失败。评测区分复用旧模型与从视频启动的整程计时，保留逐帧输赢和未参与调参的视角。
 - Viewer 打开视频重建模型时初始画面朝向主体，左右拖拽为正常 yaw；旧 ml-sharp 单图模型预览手感不回归。
 - 新 Brush 模型的 `viewer_camera` 提示从注册位姿生成，PLY / SPZ 切换保留提示；非法提示退回原取景，模型变换与窄窗口视野调整需验证。
 - 失败路径至少覆盖缺依赖、非法选项、输出名冲突、CUDA OOM 文本、SPZ 失败和取消清理。
-- Brush 参数必须符合固定 OOOBrush 1.0.0 CLI 的 help；合成烟测覆盖真实 CLI 导出，单元测试覆盖不支持参数拒绝、失败/取消和 OOM 处理，不使用用户私有视频。
+- Brush 参数必须符合固定 OOOBrush ooo-v1.2.0 CLI 的 help；合成烟测覆盖真实 CLI 导出，单元测试覆盖不支持参数拒绝、失败/取消和 OOM 处理，不使用用户私有视频。
 - 后端默认日志只显示关键阶段和失败摘要；`SHARP_LOG_LEVEL=DEBUG` 或 verbose 模式下再输出完整外部工具日志。
 
 ### 本地媒体图库 smoke checklist
@@ -108,7 +111,7 @@ python -m pytest -q
 
 - 先运行 `build_portable_release.bat -Version <version> -PlanOnly`，确认每个未跳过 target 都打印 exact Sharp GUI source SHA、`portableRuntimeRevision`、MinGit `v2.55.0.windows.3`、标准 x64 asset 和固定 SHA256；完成构建后执行 `7z t` 并核对 ZIP/`.sha256.txt`。
 - 在全新目录解压，隐藏系统 Git/Python（测试 PATH 不包含二者），断言 `update.bat` 使用包内 Python 与 `.sharp-gui-tools/git/cmd/git.exe`；Git 版本、asset digest、`portable-package.json` provenance、根 `THIRD_PARTY_NOTICES.md`、包内 `LICENSE.txt` 与两棵 license tree 都存在且匹配。
-- 视频包必须包含 `.sharp-gui-tools/brush/ooo-v1.0.0/` 的固定二进制、`INSTALLATION.json`、`LICENSE.txt`、`THIRD_PARTY_NOTICES.txt` 和完整 `upstream-release/`；核对包元数据中的来源、版本、archive/binary SHA256，执行包内 `brush-cli.exe --version` / `--help`，不能借用构建机 PATH。核心包不得复制 Brush，旧包缺 Brush 时必须明确报告依赖缺失。
+- 视频包必须包含 `.sharp-gui-tools/brush/ooo-v1.2.0/` 的固定二进制、`INSTALLATION.json`、`LICENSE.txt`、`THIRD_PARTY_NOTICES.txt` 和完整 `upstream-release/`；核对包元数据中的来源、版本、archive/binary SHA256，执行包内 `brush-cli.exe --version` / `--help`，不能借用构建机 PATH。核心包不得复制 Brush，旧包缺 Brush 时必须明确报告依赖缺失。
 - 初始受管 worktree 必须 clean 且 HEAD 等于 package metadata。用临时本地 bare remote 构造兼容目标，至少同时包含 tracked addition/modification/deletion/rename；应用后 tracked tree 必须逐项收敛到 exact target，不能留下已删除旧文件。
 - 分别验证 Stable、Latest、already-current no-op 和 Latest → Stable 显式降级；版本标签必须能区分正式 `vX.Y.Z` 与 `vX.Y.Z + N commits (abcdefg)`，apply 只能使用刚检查过的 exact SHA。
 - 在 Python/PyTorch/CUDA、`.video-reconstruction-env/`、固定 Brush 目录、模型/缓存、三个 workspace 的 inputs/outputs/model-assets/index、`config.json`、证书、日志、`portable-package.json`、`.sharp-gui-update/` 和 `.sharp-gui-tools/` 放置可校验 marker；兼容 update 与自动失败恢复后均须保留，必要时比较 hash/字节内容。

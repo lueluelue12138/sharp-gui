@@ -55,9 +55,32 @@ The video reconstruction pipeline SHALL record a normalized Y-front preview-orie
 - **AND** 系统 MUST NOT 将图片错误提交到视频重建流程
 
 #### Scenario: 用户混合拖入视频和其他文件
-- **WHEN** 用户一次拖入多个视频，或同时拖入视频和图片/模型文件
-- **THEN** UI SHALL 给出明确提示
-- **AND** 系统 MUST NOT 静默忽略部分文件或创建含糊任务
+- **WHEN** 用户一次拖入多个视频，或同时拖入视频和图片
+- **THEN** UI SHALL 打开多视角弹窗，展示素材并在确认后提交一个联合重建任务
+- **AND** 当素材混入模型文件或未知格式时 SHALL 提示并中止提交
+
+### Requirement: 多视角重建 SHALL 使用独立素材入口
+用户 SHALL 能通过上传或相册多选，把同一静态场景的多张照片、多段视频或混合素材重建为一个模型。
+
+#### Scenario: 用户选择照片合成一个模型
+- **WHEN** 有生成权限的用户通过多视角入口或相册选择栏提交一组照片
+- **THEN** 系统 SHALL 校验文件、去除重复素材并要求至少两个不同视角
+- **AND** 系统 SHALL 校正图片方向，按镜头与尺寸分组，并保留有效透明遮罩
+- **AND** 配准 SHALL 支持自动、文件名顺序或受限的两两匹配，按已注册的视角和有效轨迹分配高斯预算
+- **AND** 任务 SHALL 复用现有权限、队列、图库、缩略图和 PLY/SPZ 导出机制
+
+#### Scenario: 用户选择保留补拍数据
+- **WHEN** 重建完成且启用保留补拍数据
+- **THEN** 系统 SHALL 在工作区私有目录独立保存与模型绑定的图像、数据库、相机、坐标变换和完整性摘要
+- **AND** 清理临时任务目录 MUST NOT 清理已保存的补拍数据
+- **AND** 删除模型 SHALL 仅删除其拥有的快照，其他模型及相册原片保持不变
+
+#### Scenario: 用户为已有模型补拍
+- **WHEN** 用户从模型详情或多视角弹窗选择可补拍模型并提交新素材
+- **THEN** 系统 SHALL 验证该模型与快照，复制到独立目录，固定已注册相机并从原高斯继续训练
+- **AND** 至少一个新增视角 SHALL 与原场景配准，否则停止任务并提示增加重叠拍摄
+- **AND** 没有项目快照但有可用源视频的旧模型 SHALL 明示将采用联合重建
+- **AND** 结果 SHALL 另存，失败和取消 MUST NOT 修改原模型或原项目
 
 #### Scenario: 用户提交照片或未知媒体
 - **WHEN** 用户向视频重建入口提交照片、未知媒体 ID 或非视频媒体
@@ -83,7 +106,7 @@ The video reconstruction pipeline SHALL record a normalized Y-front preview-orie
 #### Scenario: 用户接受默认选项
 - **WHEN** 用户不修改重建弹窗中的模式和质量
 - **THEN** 任务 SHALL 使用 `自动` 模式
-- **AND** 任务 SHALL 使用设置中配置的默认质量档位
+- **AND** 单视频 SHALL 使用配置的默认质量，多视角弹窗默认选择极致
 - **AND** 弹窗 SHALL 在提交前显示即将使用的默认值
 
 #### Scenario: 用户选择物品模式
@@ -104,7 +127,7 @@ The video reconstruction pipeline SHALL record a normalized Y-front preview-orie
 - **AND** 前端 SHALL 显示本地化校验错误
 
 #### Scenario: 用户选择自定义参数
-- **WHEN** 用户选择 `自定义` 并提交目标帧数、训练迭代、输入下采样、COLMAP 匹配方式和图像缓存
+- **WHEN** 用户选择 `自定义` 并提交目标帧数、训练迭代、训练长边和匹配方式
 - **THEN** 任务 SHALL 记录该组自定义参数
 - **AND** 管线 SHALL 按该组参数构造抽帧、几何和训练命令
 - **AND** UI SHALL 在提交前解释这些参数对覆盖范围、细节、耗时和显存的影响
@@ -166,8 +189,8 @@ The video reconstruction pipeline SHALL record a normalized Y-front preview-orie
 - **THEN** 系统 SHALL 生成安全且可识别的输出文件名
 - **AND** 任务和图库 SHALL 显示可读名称
 
-#### Scenario: 自动或物品模式输出需要主体聚焦清理
-- **WHEN** `自动` 或 `物品` 模式的视频重建成功导出 Gaussian Splat PLY
+#### Scenario: 物品模式输出需要主体聚焦清理
+- **WHEN** `物品` 模式的视频重建成功导出 Gaussian Splat PLY
 - **THEN** 系统 SHALL 尝试应用主体聚焦后处理以移除远离主体、透明度低或尺度异常的游离 splat
 - **AND** 系统 SHALL 保留清理统计或降级原因，便于解释输出体积和 splat 数变化
 - **AND** 如果清理会移除过多几何，系统 SHALL 保留原始导出而不是生成空洞模型
@@ -175,6 +198,19 @@ The video reconstruction pipeline SHALL record a normalized Y-front preview-orie
 #### Scenario: 环境模式输出需要保留完整场景
 - **WHEN** 用户选择 `环境` 模式并完成视频重建
 - **THEN** 系统 SHALL 避免应用主体聚焦裁剪，优先保留完整空间场景
+
+#### Scenario: 极致自动环拍中出现遮挡画面的超大高斯
+- **WHEN** 原生训练使用极致自动模式、保留补拍数据且有可靠的向内环拍轨迹
+- **THEN** 系统 MAY 在副本中降低超过场景尺度的少量高斯的可见度，同时保留原始 PLY、几何和球谐系数
+- **AND** 候选超过总点数的 0.2% 时只能提高尺度门槛，若仍超限、轨迹不可靠或无法保留原件，系统 SHALL 使用原始导出
+- **AND** 环境模式 SHALL 跳过透明度修正
+
+#### Scenario: 同向移动视频的近镜弱遮挡
+- **WHEN** 单段同内参视频采用原生极致自动模式、保留补拍数据且相机同向移动，具有足够的非直线视差
+- **THEN** 系统 MAY 在副本中衰减靠近相机的弱遮挡点和始终偏离画面中心的大高斯
+- **AND** 有强近景、尺度不确定、候选超过 0.2%、混合素材、多图或补拍时 SHALL 跳过此分支
+- **AND** 可使用同一训练集与分辨率短程优化该副本，SH 阶数和点数 SHALL 保持不变，任务详情累计显示实际训练进度
+- **AND** 短程优化失败 SHALL 回退到修正副本，无法保留主训练原件时 SHALL 回退到原始导出，取消时 SHALL 停止发布
 
 #### Scenario: 物品模式按相机环绕几何聚焦主体
 - **WHEN** 用户显式选择 `物品` 模式且素材为环绕主体拍摄
@@ -222,14 +258,14 @@ The video reconstruction pipeline SHALL record a normalized Y-front preview-orie
 - **AND** 任务 SHALL 到达 cancelled 状态
 - **AND** 临时文件清理 SHALL 遵守保留中间文件设置
 
-#### Scenario: 用户查看训练实时进度
-- **WHEN** 视频重建任务进入高斯优化阶段且底层训练框架提供实时预览服务
-- **THEN** 系统 SHALL 在任务详情中暴露安全的实时进度入口（如本地训练查看器链接）
-- **AND** 系统 SHALL 在不降低当前日志级别的前提下记录该入口
-- **AND** 进度 SHALL 在优化阶段随训练推进更新，而不是长时间停在固定值
-- **AND** 当其他设备通过局域网访问发起或查看任务时，实时进度入口 SHALL 指向运行重建的主机地址，而不是访问者本机
-- **AND** 实时进度入口地址 MUST NOT 暴露源视频或工作区的绝对文件系统路径
-- **AND** 当实时预览服务启动失败但训练本身仍可不依赖该服务运行时，系统 SHALL 自动禁用实时预览并重试训练，而不是让任务直接失败
+#### Scenario: 点开任务卡查看实时进度
+- **WHEN** 用户点击或用键盘打开重建任务卡片
+- **THEN** UI SHALL 展示当前阶段、任务配置、排队顺序或执行时间、分阶段耗时和可用的视角计数
+- **AND** 训练时 SHALL 根据引擎上报步数和时间展示步数、高斯数量、速度和可用的剩余训练时间预估
+- **AND** UI SHALL 区分整体进度和阶段计数，显示重试和长时间没有输出的提示
+- **AND** 弹窗 SHALL 随任务刷新至终态并冻结计时，失败时保留最后阶段和本地化原因
+- **AND** 关闭详情 MUST NOT 取消任务，取消操作使用独立按钮
+- **AND** 详情 MUST NOT 公开原始日志、命令、项目文件和本地绝对路径
 
 ### Requirement: 系统 SHALL 检测重建依赖可用性
 系统 SHALL 在用户运行视频重建前暴露必需依赖的可用状态，并在依赖缺失时给出明确提示。
@@ -303,15 +339,15 @@ The video reconstruction pipeline SHALL record a normalized Y-front preview-orie
 #### Scenario: 质量档绑定特征匹配策略
 - **WHEN** 用户选择不同质量档运行视频重建
 - **THEN** 系统 SHALL 按质量档选择合适的相机特征匹配策略，在重建鲁棒性与耗时之间取得平衡
-- **AND** 系统 SHALL 对高质量和极致档默认使用不依赖联网词表的完整匹配策略，优先保证相机注册完整
+- **AND** 系统 SHALL 在高质量和极致档采用本地特征检索与几何验证，短序列允许两两匹配，长序列兼顾相邻帧和跨时间回环
 - **AND** 系统 SHALL 允许自定义参数选择可扩展匹配策略，用于优先覆盖长时间连续走拍视频，避免随帧数平方增长的完整匹配压力
 - **AND** 系统 SHOULD 优先减少高质量和极致档的配准断链，即使因此需要更长的 COLMAP 匹配时间
 - **AND** 系统 MUST NOT 保留没有 UI 或配置入口的隐藏匹配策略回退，避免实际行为和质量档说明不一致
 
 #### Scenario: 配准相机过少时安全降级
 - **WHEN** 几何阶段成功注册的相机数量过少，不足以安全运行默认相机采样策略
-- **THEN** 系统 SHALL 自动改用不依赖最小相机数的采样策略，而不是让任务因采样断言失败而崩溃
-- **AND** 系统 SHALL 记录该降级与实际注册相机数，便于解释重建质量
+- **THEN** 系统 SHALL 在可行时补密或扩大匹配范围，仍不足则在训练前停止并显示重拍提示
+- **AND** 系统 SHALL 记录每次尝试和实际注册相机数
 
 ### Requirement: 视频重建 UI MUST 本地化
 系统 MUST 为视频重建动作、弹窗、选项、依赖状态、任务阶段、权限提示、失败原因和设置项提供中英文文本。

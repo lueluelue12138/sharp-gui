@@ -1,9 +1,37 @@
 from flask import Blueprint, current_app, jsonify, request
+from werkzeug.exceptions import RequestEntityTooLarge
 
 from backend.config import get_video_reconstruction_config
-from backend.services import video_reconstruction
+from backend.services import reconstruction_materials, video_reconstruction
 
 bp = Blueprint("video_reconstruction", __name__)
+
+
+def _enqueue(paths, payload):
+    try:
+        task = current_app.config["TASK_MANAGER"].enqueue_video_reconstruction(payload)
+    except Exception:
+        video_reconstruction.cleanup_pending_task(paths, payload)
+        raise
+    return jsonify({"success": True, "task": task})
+
+
+@bp.route("/api/video-reconstructions/materials", methods=["POST"])
+def create_material_reconstruction():
+    """同一场景的多图、视频组合或在已有重建上补拍，始终产出新模型。"""
+    paths = current_app.config["PATH_CONTEXT"]
+    request.max_content_length = reconstruction_materials.MAX_TOTAL_BYTES + 8 * 1024 ** 2
+    request.max_form_parts = reconstruction_materials.MAX_MATERIALS + 24
+    try:
+        payload, error, status = reconstruction_materials.build_task(
+            paths, request.form, request.files.getlist('files'),
+        )
+    except RequestEntityTooLarge:
+        return jsonify({'code': 'video_reconstruction_materials_too_large',
+                        'error': 'Too many files or upload size limit exceeded.'}), 413
+    if error:
+        return jsonify(error), status
+    return _enqueue(paths, payload)
 
 
 @bp.route("/api/video-reconstructions", methods=["POST"])
@@ -20,12 +48,7 @@ def create_video_reconstruction():
     if build_error:
         return jsonify(build_error), build_status
 
-    task_manager = current_app.config["TASK_MANAGER"]
-    task = task_manager.enqueue_video_reconstruction(task_payload)
-    return jsonify({
-        "success": True,
-        "task": task,
-    })
+    return _enqueue(paths, task_payload)
 
 
 @bp.route("/api/video-reconstructions/upload", methods=["POST"])
@@ -48,12 +71,7 @@ def upload_video_reconstruction():
     if build_error:
         return jsonify(build_error), build_status
 
-    task_manager = current_app.config["TASK_MANAGER"]
-    task = task_manager.enqueue_video_reconstruction(task_payload)
-    return jsonify({
-        "success": True,
-        "task": task,
-    })
+    return _enqueue(paths, task_payload)
 
 
 @bp.route("/api/video-reconstructions/status")

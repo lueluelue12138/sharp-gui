@@ -73,6 +73,8 @@ def is_sensitive_served_file(abs_path):
         return True
     if name.lower() in SENSITIVE_FILE_NAMES:
         return True
+    if name.lower().endswith('.meta.json') or '.meta.json.tmp-' in name.lower():
+        return True
     _, ext = os.path.splitext(name)
     return ext.lower() in SENSITIVE_FILE_EXTENSIONS
 

@@ -711,6 +711,14 @@ def requires_browser_audio_stream(filename, audio_codec):
     )
 
 
+def can_remux_browser_video(meta):
+    return (
+        meta.get("video_codec") == "h264"
+        and requires_browser_audio_stream(meta.get("name", ""), meta.get("audio_codec"))
+        and (meta.get("duration") or 0) > 0
+    )
+
+
 def get_optional_command(name):
     return which(name)
 
@@ -749,13 +757,15 @@ def probe_video_metadata(full_path):
                 "error",
                 "-print_format",
                 "json",
-                "-show_format",
-                "-show_streams",
+                "-show_entries",
+                "format=duration,bit_rate:stream=codec_type,codec_name,duration,width,height,bit_rate:"
+                "stream_disposition=attached_pic",
                 full_path,
             ],
             check=False,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=8,
         )
     except Exception as exc:
@@ -775,7 +785,9 @@ def probe_video_metadata(full_path):
         streams = []
 
     video_stream = next(
-        (stream for stream in streams if isinstance(stream, dict) and stream.get("codec_type") == "video"),
+        (stream for stream in streams if isinstance(stream, dict)
+         and stream.get("codec_type") == "video"
+         and not stream.get("disposition", {}).get("attached_pic")),
         {},
     )
     audio_stream = next(
@@ -1098,6 +1110,26 @@ def get_video_poster_filename(video_id, meta):
     return f"{video_id}-{version}-{VIDEO_POSTER_WIDTH}.jpg"
 
 
+def build_browser_remux_command(full_path, start_seconds):
+    """从前一个关键帧开始复制 H.264，仅把不兼容音轨转为 AAC。"""
+    ffmpeg = get_optional_command("ffmpeg")
+    if not ffmpeg:
+        return None
+
+    # frag_discont 保留跳转后的绝对解码时间。给开头的 B 帧和 AAC 预滚留一秒，
+    # 浏览器通过 SourceBuffer.timestampOffset 移除同一秒，避免负时间戳回绕。
+    return [
+        ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+        "-copyts", "-start_at_zero", "-ss", f"{start_seconds:.3f}", "-noaccurate_seek",
+        "-readrate", "1.25", "-readrate_initial_burst", "30", "-readrate_catchup", "2",
+        "-i", full_path, "-map", "0:V:0", "-map", "0:a:0",
+        "-c:v", "copy", "-c:a", "aac", "-ac", "2", "-b:a", "256k",
+        "-avoid_negative_ts", "disabled", "-output_ts_offset", "1", "-use_editlist", "0",
+        "-movflags", "+empty_moov+frag_discont+default_base_moof+frag_keyframe+skip_trailer",
+        "-frag_duration", "400000", "-flush_packets", "1", "-f", "mp4", "pipe:1",
+    ]
+
+
 def build_browser_audio_stream_command(full_path, start_seconds=0):
     """按播放进度实时把不兼容音轨转为 AAC，不生成持久缓存。"""
     ffmpeg = get_optional_command("ffmpeg")
@@ -1164,6 +1196,14 @@ def ensure_video_poster(paths, video_id):
     if not ffmpeg:
         return None
 
+    with thumbnail_generation_semaphore:
+        if os.path.exists(poster_path):
+            return poster_path
+        return generate_video_poster(paths, video_id, ffmpeg, full_path, poster_path)
+
+
+def generate_video_poster(paths, video_id, ffmpeg, full_path, poster_path):
+    """与照片缩略图共用并发上限，防止冷缓存列表同时启动大量解码进程。"""
     os.makedirs(paths.video_poster_folder, exist_ok=True)
     temp_path = f"{poster_path}.tmp-{uuid.uuid4().hex[:8]}.jpg"
     try:
@@ -1173,6 +1213,8 @@ def ensure_video_poster(paths, video_id):
                 "-hide_banner",
                 "-loglevel",
                 "error",
+                "-threads",
+                "2",
                 "-ss",
                 "0.5",
                 "-i",
@@ -1330,6 +1372,8 @@ def build_photo_item(paths, meta):
             "audio_codec": meta.get("audio_codec"),
             "bitrate": meta.get("bitrate"),
         })
+        if can_remux_browser_video(item):
+            item["remux_url"] = item["playback_url"] + "?remux=1"
     else:
         item.update({
             "thumb_url": f"/api/photo-thumbnail/{meta['id']}",

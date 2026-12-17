@@ -1,4 +1,18 @@
-# 视频重建画质复核（2026-10-10）
+# 视频与多视角重建画质复核
+
+## 复核方法
+
+评测在开发环境单独安装与 PyTorch/CUDA 对应的 gsplat、LPIPS 和 AlexNet 权重。静帧清单含 `name`、`scene`、`ply`、`views`，每个视角含原图 `file`、像素内参 `K`、世界到相机矩阵 `view`、`width`、`height` 和可选 `radial`。连续轨迹文件每个键对应同一条路径在不同坐标系内的相机数组。用同一键比较处理前后的模型，保持近裁面探测距离一致。
+
+共同可见区域的检查可用 `python -m tools.evaluate_reconstruction_motion reference.ply track.json reference results --compare-ply candidate.ply --compare-key candidate`。两组相机须已对齐，使用完全相同的内参和帧数。结果 `shared.json` 同时记录共有边缘、任一方检出的边缘、全部共同有效像素及面积。
+
+```powershell
+python -m tools.evaluate_reconstruction views.json
+python -m tools.evaluate_reconstruction_motion sharp.ply track.json sharp motion-sharp --near-probe 1.5 --save-png
+python -m tools.evaluate_reconstruction_motion reference.ply track.json reference motion-reference --near-probe 1.528732 --save-png
+```
+
+## 2026-10-10 历史视频实测
 
 > 本文为 2026-10-10 的历史实测，不代表当前版本的训练引擎及性能。当前环境与生成记录说明见[部署指南](deployment.md)和[使用指南](usage.md#查看重建信息)。
 

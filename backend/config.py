@@ -38,7 +38,7 @@ def get_default_access_control_config():
 
 def get_default_video_reconstruction_config():
     return {
-        "default_quality": "high",
+        "default_quality": "extreme",
         "default_engine": "brush",
         "vram_budget": "12gb",
         "keep_intermediate_files": False,

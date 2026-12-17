@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import zlib
 
 import numpy as np
 from plyfile import PlyData, PlyElement
@@ -401,20 +402,57 @@ def test_spz_streaming_chunks_preserve_global_attribute_layout(tmp_path, monkeyp
 
     model_convert.ply_to_spz(source_path, chunked_spz)
 
-    assert gzip.decompress(chunked_spz.read_bytes()) == gzip.decompress(single_spz.read_bytes())
+    decoder = zlib.decompressobj(wbits=31)
+    assert decoder.decompress(chunked_spz.read_bytes()) == gzip.decompress(single_spz.read_bytes())
+    assert decoder.eof and not decoder.unused_data
     assert decode_spz_v3_for_test(chunked_spz)[2] == 3
 
 
-@pytest.mark.parametrize('sh_degree', range(4))
-def test_spz_is_readable_with_project_spark_decoder(tmp_path, sh_degree):
+def test_spz_parallel_writer_error_preserves_previous_file(tmp_path, monkeypatch):
+    source = make_gaussian_vertices(3, point_count=5)
+    source_path = write_gaussian_ply(tmp_path / 'source.ply', source)
+    target = tmp_path / 'existing.spz'
+    target.write_bytes(b'previous')
+    monkeypatch.setattr(model_convert, 'SPZ_CHUNK_POINTS', 2)
+    original = model_convert._deflate_spz_block
+
+    def fail_on_last_block(data):
+        if len(data) == 45:
+            raise OSError('write failed')
+        return original(data)
+
+    monkeypatch.setattr(model_convert, '_deflate_spz_block', fail_on_last_block)
+    with pytest.raises(OSError, match='write failed'):
+        model_convert.ply_to_spz(source_path, target, full_sh_precision=True)
+    assert target.read_bytes() == b'previous'
+    assert not list(tmp_path.glob('.spz-*.tmp'))
+
+
+def test_extreme_spz_preserves_all_eight_sh_bits_across_chunks(tmp_path, monkeypatch):
+    source = make_gaussian_vertices(3, point_count=4)
+    source['f_rest_0'] = np.array([-3., -1., 1., 3.]) / 128
+    source['f_rest_44'] = np.array([-7., -2., 2., 7.]) / 128
+    source_path = write_gaussian_ply(tmp_path / 'source.ply', source)
+    target = tmp_path / 'extreme.spz'
+    monkeypatch.setattr(model_convert, 'SPZ_CHUNK_POINTS', 2)
+    model_convert.ply_to_spz(source_path, target, full_sh_precision=True)
+    decoded, _, _ = decode_spz_v3_for_test(target)
+    for name in ('f_rest_0', 'f_rest_44'):
+        np.testing.assert_array_equal(decoded[name], source[name])
+
+
+@pytest.mark.parametrize('sh_degree,full_sh_precision', [(0, False), (1, False), (2, False), (3, False), (3, True)])
+def test_spz_is_readable_with_project_spark_decoder(tmp_path, sh_degree, full_sh_precision, monkeypatch):
     node = shutil.which('node')
     spark_module = Path(__file__).resolve().parents[1] / 'frontend/node_modules/@sparkjsdev/spark/dist/spark.module.js'
     if node is None or not spark_module.is_file():
         pytest.skip('Spark decoder integration requires installed frontend dependencies and Node.js')
     source = make_gaussian_vertices(sh_degree)
+    if full_sh_precision:
+        monkeypatch.setattr(model_convert, 'SPZ_CHUNK_POINTS', 1)
     source_path = write_gaussian_ply(tmp_path / 'spark.ply', source)
     spz_path = tmp_path / 'spark.spz'
-    model_convert.ply_to_spz(source_path, spz_path)
+    model_convert.ply_to_spz(source_path, spz_path, full_sh_precision=full_sh_precision)
     decoded, _, _ = decode_spz_v3_for_test(spz_path)
     script = '''
         import { readFileSync } from 'node:fs';

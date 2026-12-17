@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
+import { DEFAULT_CAMERA_CONFIG } from './camera.js';
 import { canEditModelAsset, resolveModelAssetSource } from './modelAssets.js';
 import { getShareBoundsView } from './shareFraming.js';
 import { getNextModelReloadToken } from './modelPreviewState.js';
@@ -9,6 +11,7 @@ import { resolveViewerOrientation } from './viewerOrientation.js';
 import { detectImportedModelOrientation, hasMlSharpPlyHeader } from './importedModelPreview.js';
 import {
   composeViewerModelQuaternion,
+  getBoundsCameraView,
   getReconstructionCameraView,
   getViewerModelLoadKey,
   isViewerLoadCurrent,
@@ -96,6 +99,74 @@ describe('reconstruction camera framing', () => {
     assert.equal(getReconstructionCameraView({ ...cameraHint, up: [0, 0, 1] }, matrix, 1), null);
     assert.equal(getReconstructionCameraView({ ...cameraHint, aspect: NaN }, matrix, 1), null);
     assert.equal(getReconstructionCameraView(cameraHint, matrix, 0), null);
+  });
+});
+
+describe('bounds camera reset', () => {
+  const config = DEFAULT_CAMERA_CONFIG;
+  const model = { source: 'gallery', sourceMediaType: 'image' } as const;
+  const camera = new THREE.PerspectiveCamera(config.fov, 2048 / 1016);
+  const makeBounds = (center: [number, number, number], size: [number, number, number]) =>
+    new THREE.Box3().setFromCenterAndSize(new THREE.Vector3(...center), new THREE.Vector3(...size));
+  const deepBounds = makeBounds([2.47, 46.69, -94.48], [172.06, 152.75, 185.29]);
+
+  for (const [name, bounds] of [
+    ['seaside table', deepBounds],
+    ['airplane', makeBounds([0.16, 48.2, -78.08], [115.92, 131.82, 153.24])],
+    ['portrait', makeBounds([-37.74, 35.05, -89.12], [139.28, 73.24, 175.17])],
+    ['front surface beyond the orbit limit', makeBounds([0, 40, -85], [100, 90, 140])],
+  ] as const) {
+    it(`keeps the generated image camera in front of the ${name} after OrbitControls updates`, () => {
+      for (const source of ['gallery', 'model-asset-generated'] as const) {
+        const view = getBoundsCameraView(bounds, camera, { ...model, source }, 'default', config);
+        const controls = new OrbitControls(camera);
+        controls.minDistance = config.minDistance;
+        controls.maxDistance = config.maxDistance;
+        camera.position.copy(view.position);
+        controls.target.copy(view.target);
+        controls.update();
+
+        assert.equal(view.mode, 'bounds-default');
+        assert.ok(camera.position.distanceTo(new THREE.Vector3(...config.initialPosition)) < 1e-9);
+        assert.ok(camera.getWorldDirection(new THREE.Vector3()).distanceTo(new THREE.Vector3(0, 0, -1)) < 1e-9);
+        assert.ok(controls.getDistance() <= config.maxDistance);
+        assert.ok(camera.position.z > bounds.max.z);
+      }
+    });
+  }
+
+  it('preserves normal image framing and bounds centering that stays outside the model', () => {
+    const indoorBounds = makeBounds([-1.56, 0.93, -5.15], [12.16, 9.32, 8.59]);
+    const indoor = getBoundsCameraView(indoorBounds, camera, model, 'default', config);
+    assert.equal(indoor.mode, 'bounds-default');
+    assert.deepEqual(indoor.position.toArray(), config.initialPosition);
+    assert.ok(indoor.target.distanceTo(new THREE.Vector3(0, 0, -1.130282)) < 1e-9);
+
+    const shallowBounds = makeBounds([9, 0, -8], [10, 5, 8]);
+    const shallow = getBoundsCameraView(shallowBounds, camera, model, 'default', config);
+    assert.equal(shallow.mode, 'bounds-centered');
+    assert.deepEqual(shallow.target.toArray(), [9, 0, -8]);
+  });
+
+  it('preserves bounds centering for video, imported, temporary, and unknown models', () => {
+    const sources = [
+      { ...model, sourceMediaType: 'video' },
+      { ...model, sourceMediaType: null },
+      { ...model, source: 'model-asset-imported' },
+      { ...model, source: 'temporary' },
+    ] as const;
+    for (const source of sources) {
+      const view = getBoundsCameraView(deepBounds, camera, source, 'default', config);
+      assert.equal(view.mode, 'bounds-centered');
+      assert.ok(view.target.distanceTo(new THREE.Vector3(2.47, 46.69, -94.48)) < 1e-9);
+      assert.ok(Math.abs(view.position.distanceTo(view.target) - 213.4285) < 1e-9);
+    }
+    const video = getBoundsCameraView(
+      makeBounds([0, 0, -8], [10, 5, 8]),
+      camera, { ...model, sourceMediaType: 'video' }, 'y-front', config,
+    );
+    assert.equal(video.mode, 'bounds-centered');
+    assert.deepEqual(video.target.toArray(), [0, 0, -8]);
   });
 });
 

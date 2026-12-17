@@ -12,8 +12,8 @@ from flask import (
     request,
     send_file,
     send_from_directory,
-    stream_with_context,
 )
+from werkzeug.wsgi import FileWrapper
 
 from backend.services import model_assets, model_sources, photo_gallery
 
@@ -85,10 +85,9 @@ def delete_photo_album(album_id):
 @bp.route("/api/photo-albums/<album_id>/scan", methods=["POST"])
 def scan_photo_album_endpoint(album_id):
     """重新扫描照片相册。"""
-    if not g.is_owner:
-        return jsonify({"error": "Photo albums can only be rescanned from localhost"}), 403
-
     payload, status_code = photo_gallery.rescan_photo_album(get_paths(), album_id)
+    if not g.is_owner and payload.get("success") is False:
+        payload["error"] = payload["album"].get("error") or "Photo album scan failed"
     return jsonify(payload), status_code
 
 
@@ -205,6 +204,20 @@ def source_thumbnail_response(paths, media_id, media_type):
     return response
 
 
+def video_file_wrapper(file, block_size):
+    """让 Werkzeug 继续处理 Range/If-Range，减少长视频的磁盘读取和 TLS 写入次数。"""
+    size = 256 * 1024
+    # 手机常用 bytes=0-1 或后缀范围探测容器，避免为小请求预读整块。
+    requested = request.range
+    if requested and len(requested.ranges) == 1:
+        start, end = requested.ranges[0]
+        if end is not None:
+            size = min(size, end - start)
+        elif start < 0:
+            size = min(size, -start)
+    return FileWrapper(file, max(block_size, size))
+
+
 def send_video_file(video_id):
     paths = get_paths()
     resolved = photo_gallery.resolve_media_path(
@@ -218,18 +231,27 @@ def send_video_file(video_id):
     _, full_path, meta = resolved
     download = request.args.get("download", "0").lower() in ("1", "true", "yes")
     audio_stream = request.args.get("audio", "0").lower() in ("1", "true", "yes")
-    if audio_stream and not download:
+    remux = request.args.get("remux") == "1"
+    if (audio_stream or remux) and not download:
+        if remux and not photo_gallery.can_remux_browser_video(meta):
+            return jsonify({"error": "Unsupported video for remux"}), 400
         try:
-            start_seconds = max(0.0, float(request.args.get("start", "0")))
+            start_seconds = float(request.args.get("start", "0"))
         except (TypeError, ValueError):
             return jsonify({"error": "Invalid audio stream start time"}), 400
-        if not math.isfinite(start_seconds):
+        if not math.isfinite(start_seconds) or (remux and not 0 <= start_seconds < meta["duration"]):
             return jsonify({"error": "Invalid audio stream start time"}), 400
 
-        command = photo_gallery.build_browser_audio_stream_command(full_path, start_seconds)
+        command = (
+            photo_gallery.build_browser_remux_command(full_path, start_seconds)
+            if remux else photo_gallery.build_browser_audio_stream_command(full_path, start_seconds)
+        )
         if not command:
             return jsonify({"error": "FFmpeg is required for compatible audio streaming"}), 503
 
+        mimetype = "video/mp4" if remux else "audio/aac"
+        if request.method == "HEAD":
+            return Response(mimetype=mimetype)
         if not photo_gallery.browser_audio_stream_semaphore.acquire(blocking=False):
             return jsonify({"error": "Too many compatible audio streams"}), 429
 
@@ -245,7 +267,7 @@ def send_video_file(video_id):
             photo_gallery.browser_audio_stream_semaphore.release()
             return jsonify({"error": "Compatible audio stream could not be started"}), 503
 
-        def generate_audio():
+        def generate_stream():
             try:
                 while process.stdout:
                     chunk = process.stdout.read(64 * 1024)
@@ -267,15 +289,16 @@ def send_video_file(video_id):
                     photo_gallery.browser_audio_stream_semaphore.release()
 
         response = Response(
-            stream_with_context(generate_audio()),
-            mimetype="audio/aac",
-            direct_passthrough=True,
+            generate_stream(),
+            mimetype=mimetype,
         )
         response.cache_control.no_store = True
         response.cache_control.no_cache = True
         response.headers["X-Accel-Buffering"] = "no"
         return response
 
+    # 保留生产 WSGI 服务器可能提供的原生 sendfile 包装器。
+    request.environ.setdefault("wsgi.file_wrapper", video_file_wrapper)
     response = send_from_directory(
         os.path.dirname(full_path),
         os.path.basename(full_path),
@@ -285,6 +308,7 @@ def send_video_file(video_id):
         conditional=True,
         max_age=3600,
     )
+    response.accept_ranges = "bytes"
     return response
 
 

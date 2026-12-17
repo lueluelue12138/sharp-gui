@@ -16,7 +16,10 @@ from werkzeug.utils import secure_filename
 
 from backend import runtime
 from backend.config import get_video_reconstruction_config
-from backend.services import brush_engine, model_gallery, model_generation, photo_gallery, video_geometry
+from backend.services import (
+    brush_engine, model_gallery, model_generation, photo_gallery, reconstruction_opacity, reconstruction_progress,
+    reconstruction_projects, video_geometry,
+)
 from backend.services.model_orientation import VIEWER_ORIENTATION_Y_FRONT
 from backend.services.static_files import is_real_path_inside
 
@@ -110,6 +113,7 @@ VIDEO_RUNTIME_PROCESS_TOKENS = (
 )
 
 _DEPENDENCY_STATUS_LOCK = threading.Lock()
+_OUTPUT_LOCK = threading.Lock()
 _DEPENDENCY_STATUS_CACHE = None
 _DEPENDENCY_STATUS_CHECKED_AT = None
 _DEPENDENCY_STATUS_REFRESHING = False
@@ -257,13 +261,13 @@ def validate_reconstruction_options(data):
     engine = data.get("engine") or config["default_engine"]
     output_name = data.get("output_name")
 
-    if mode not in VALID_RECONSTRUCTION_MODES:
+    if not isinstance(mode, str) or mode not in VALID_RECONSTRUCTION_MODES:
         return None, {
             "error": "Unsupported reconstruction mode",
             "code": ERROR_INVALID_REQUEST,
             "field": "mode",
         }, 400
-    if quality not in VALID_RECONSTRUCTION_QUALITIES:
+    if not isinstance(quality, str) or quality not in VALID_RECONSTRUCTION_QUALITIES:
         return None, {
             "error": "Unsupported reconstruction quality",
             "code": ERROR_INVALID_REQUEST,
@@ -271,12 +275,12 @@ def validate_reconstruction_options(data):
         }, 400
 
     custom_options = None
-    if quality == CUSTOM_RECONSTRUCTION_QUALITY:
+    if isinstance(engine, str) and quality == CUSTOM_RECONSTRUCTION_QUALITY:
         custom_options, custom_error = normalize_custom_quality_options(data.get("custom_options"), engine)
         if custom_error:
             return None, custom_error, 400
 
-    if engine not in VALID_RECONSTRUCTION_ENGINES:
+    if not isinstance(engine, str) or engine not in VALID_RECONSTRUCTION_ENGINES:
         return None, {
             "error": "Unsupported reconstruction engine",
             "code": ERROR_INVALID_REQUEST,
@@ -310,6 +314,7 @@ def validate_reconstruction_options(data):
         "output_name": output_name or None,
         "custom_options": custom_options,
         "keep_intermediate_files": coerce_form_bool(keep_intermediate_files, config["keep_intermediate_files"]),
+        "retain_project": coerce_form_bool(data.get("retain_project"), True),
     }, None, 200
 
 
@@ -365,7 +370,7 @@ def resolve_brush_quality_profile(quality, vram_budget, custom_options=None):
         'preview': (6, 9, 1600, 1200, 4096, 8000, 7000, 0.0022, 0.11),
         # 中档对齐 OOOSplat 均衡档的实际工作图、帧覆盖和配准预算。
         'high': (8, 12, 1920, 1600, 8192, 15000, 13000, 0.002, 0.12),
-        'extreme': (12, 15, 3840, 3200, 16384, 30000, 23000, 0.0016, 0.14),
+        'extreme': (12, 15, 3840, 3200, 16384, 30000, 24000, 0.0015, 0.15),
     }
     fps, rescue_fps, resolution, sfm_resolution, features, iterations, stop, threshold, fraction = presets.get(quality, presets['high'])
     # 引擎版本与增密阈值必须一起变化；这不是旧 0.3.0 梯度口径。
@@ -396,24 +401,30 @@ def resolve_brush_quality_profile(quality, vram_budget, custom_options=None):
     return profile
 
 
-def effective_vram_budget(configured):
-    """仅在任务开始探测显存；用户预算可以更低，不能高于实际设备。"""
+def gpu_memory_mib():
+    """配准使用 GPU 0，按同一块显卡的实际容量计算预算。"""
     try:
         result = subprocess.run(
             ['nvidia-smi', '--query-gpu=memory.total', '--format=csv,noheader,nounits'],
             capture_output=True, text=True, timeout=5,
         )
-        if result.returncode:
-            return configured
-        memory_mb = max(int(line.strip()) for line in result.stdout.splitlines() if line.strip())
+        if not result.returncode:
+            return next((int(line.strip()) for line in result.stdout.splitlines() if line.strip()), None)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def effective_vram_budget(configured):
+    """用户预算可以更低，不能高于实际设备。"""
+    memory_mb = gpu_memory_mib()
+    if memory_mb:
         # 留出驱动保留显存造成的 MiB 偏差，12227 MiB 属于标称 12GB 卡。
         detected = '24gb' if memory_mb >= 23000 else '16gb' if memory_mb >= 15300 else '12gb' if memory_mb >= 11500 else '8gb'
         if configured == 'auto':
             return detected
         order = ['8gb', '12gb', '16gb', '24gb']
         return order[min(order.index(configured), order.index(detected))] if configured in order else detected
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return configured
+    return configured
 
 
 def resolve_quality_profile(quality, vram_budget, custom_options=None, engine='brush'):
@@ -460,6 +471,9 @@ def command_version(name, args=None, timeout=5):
             time.sleep(0.25)
         output = (result.stdout or result.stderr or "").strip().splitlines()
         return {
+            **({'native_camera': all(flag in result.stdout + result.stderr for flag in (
+                '--geometry-supervision', '--max-scene-batch-cache-size',
+            ))} if args == ['--help'] else {}),
             "name": name,
             "category": "required",
             "required": True,
@@ -523,6 +537,11 @@ def _scan_dependencies():
             'summary': {'available': available, 'brush_available': available}}
 
 
+def has_native_camera_support(dependencies):
+    """只有支持原始镜头与训练缓存参数的版本能安全地处理混合视图。"""
+    return any(tool.get('native_camera') for tool in dependencies.get('brush', {}).get('tools', []))
+
+
 def resolve_engine_strategy(engine, dependencies=None):
     if engine not in VALID_RECONSTRUCTION_ENGINES:
         return None, ERROR_INVALID_REQUEST
@@ -563,6 +582,14 @@ def unique_output_paths(paths, requested_name, fallback_name):
         if not os.path.exists(ply_path) and not os.path.exists(spz_path) and not os.path.exists(metadata_path):
             return stem, ply_path, spz_path
     raise RuntimeError("Could not allocate a unique output name")
+
+
+def reserve_output(paths, task, fallback):
+    """一次性分配并占用输出名，避免并发请求覆盖同名重建。"""
+    with _OUTPUT_LOCK:
+        name, ply_path, spz_path = unique_output_paths(paths, task.get('output_name'), fallback)
+        task.update(filename=f'{name}.ply', output_name=name, output_path=ply_path, spz_path=spz_path)
+        model_gallery.write_model_metadata(paths, name, build_video_model_metadata(task))
 
 
 def resolve_source_video(paths, video_id):
@@ -609,18 +636,11 @@ def build_video_task(paths, request_data):
             "dependencies": dependencies,
         }, 409
 
-    output_name, output_path, spz_path = unique_output_paths(
-        paths,
-        request_data.get("output_name"),
-        meta.get("name") or os.path.basename(full_path),
-    )
-
     from backend.services import model_sources
     source_identity = model_sources.capture_source(full_path, meta.get('name'), 'video', meta)
     model_sources.remember_album_source(paths, request_data['video_id'], model_sources.media_version(meta), source_identity['id'])
     task_payload = {
         "kind": TASK_KIND_VIDEO_3DGS,
-        "filename": f"{output_name}.ply",
         "source_media_id": (meta.get('source_media_id') if request_data['video_id'].startswith('model-sources_')
                             else request_data['video_id']),
         "source_identity": source_identity,
@@ -634,9 +654,8 @@ def build_video_task(paths, request_data):
         "engine": request_data["engine"],
         "resolved_engine": engine,
         "vram_budget": request_data["vram_budget"],
-        "output_name": output_name,
-        "output_path": output_path,
-        "spz_path": spz_path,
+        "output_name": request_data.get("output_name"),
+        "retain_project": request_data.get("retain_project", True),
         "keep_intermediate_files": request_data["keep_intermediate_files"],
         "details": {
             "dependencies": dependencies,
@@ -644,7 +663,7 @@ def build_video_task(paths, request_data):
             "logs": [],
         },
     }
-    prepare_video_model_assets(paths, task_payload, generate_thumbnail=False)
+    reserve_output(paths, task_payload, task_payload["source_name"])
     return task_payload, None, 200
 
 
@@ -684,11 +703,6 @@ def build_uploaded_video_task(paths, request_data, uploaded_file):
         }, 409
 
     source_name = request_data.get("source_name") or uploaded_file.filename or "video.mp4"
-    output_name, output_path, spz_path = unique_output_paths(
-        paths,
-        request_data.get("output_name"),
-        source_name,
-    )
     source_video_path = save_uploaded_source_video(paths, uploaded_file)
 
     from backend.services import model_sources
@@ -696,7 +710,6 @@ def build_uploaded_video_task(paths, request_data, uploaded_file):
 
     task_payload = {
         "kind": TASK_KIND_VIDEO_3DGS,
-        "filename": f"{output_name}.ply",
         "source_media_id": None,
         "source_identity": source_identity,
         "source_id": source_identity['id'],
@@ -710,9 +723,8 @@ def build_uploaded_video_task(paths, request_data, uploaded_file):
         "engine": request_data["engine"],
         "resolved_engine": engine,
         "vram_budget": request_data["vram_budget"],
-        "output_name": output_name,
-        "output_path": output_path,
-        "spz_path": spz_path,
+        "output_name": request_data.get("output_name"),
+        "retain_project": request_data.get("retain_project", True),
         "keep_intermediate_files": request_data["keep_intermediate_files"],
         "details": {
             "dependencies": dependencies,
@@ -720,7 +732,11 @@ def build_uploaded_video_task(paths, request_data, uploaded_file):
             "logs": [],
         },
     }
-    prepare_video_model_assets(paths, task_payload, generate_thumbnail=False)
+    try:
+        reserve_output(paths, task_payload, source_name)
+    except Exception:
+        model_gallery.delete_uploaded_source_video(paths, task_payload)
+        raise
     return task_payload, None, 200
 
 
@@ -808,10 +824,13 @@ def build_video_model_metadata(task):
     details = task.get('details') or {}
     report = {key: copy.deepcopy(details[key]) for key in (
         'resource_profile', 'geometry', 'stage_durations', 'focused_cleanup', 'output_stats',
-        'brush_oom_retry', 'up_alignment',
+        'brush_oom_retry', 'up_alignment', 'orbit_opacity',
     ) if key in details}
     return {
-        "source_media_type": "video",
+        "source_media_type": task.get("source_media_type", "video"),
+        "source_count": task.get("source_count", 1),
+        "reconstruction_project_id": task.get("reconstruction_project_id"),
+        "reconstruction_parent_id": task.get("parent_model_id"),
         "viewer_orientation": VIEWER_ORIENTATION_Y_FRONT,
         'viewer_camera': details.get('viewer_camera'),
         'point_count': (details.get('output_stats') or {}).get('vertex_count'),
@@ -846,7 +865,10 @@ def prepare_video_model_assets(paths, task, *, generate_thumbnail=True):
 
     if generate_thumbnail:
         try:
-            model_gallery.generate_video_thumbnail(paths, task["source_video_path"], model_id)
+            if task.get('_thumbnail_source'):
+                model_gallery.generate_thumbnail(paths, task['_thumbnail_source'], task['filename'])
+            elif task.get('source_video_path'):
+                model_gallery.generate_video_thumbnail(paths, task["source_video_path"], model_id)
         except Exception as exc:
             print(f"⚠️ Failed to generate video model thumbnail for {model_id}: {exc}")
 
@@ -874,6 +896,8 @@ def update_task(task_manager, task_id, **patch):
     with task_manager.task_lock:
         task = task_manager.task_status.get(task_id)
         if task:
+            if task.get('status') == 'cancelled' and patch.get('status') != 'cancelled':
+                return
             now = time.time()
             previous_stage = task.get("stage")
             new_stage = patch.get("stage")
@@ -891,6 +915,8 @@ def update_task(task_manager, task_id, **patch):
             if patch.get('status') == 'completed':
                 task['_generation_completed_monotonic'] = time.monotonic()
             task.update(patch)
+            if patch.get('status') in ('completed', 'failed', 'cancelled'):
+                reconstruction_progress.finish(task)
             started_at = task.get("started_at")
             total_elapsed = (now - started_at) if started_at else None
             details = task.get("details")
@@ -968,6 +994,7 @@ def append_task_log(task_manager, task_id, line, limit=80):
         if not task:
             return
         details = task.setdefault("details", {})
+        reconstruction_progress.observe(task, text[:1000])
         logs = details.setdefault("logs", [])
         logs.append(text[-1000:])
         if len(logs) > limit:
@@ -1307,6 +1334,15 @@ def cleanup_unfinished_model_assets(paths, task):
 def cleanup_failed_task_artifacts(paths, task, job_dir, keep_intermediate):
     """Clean controlled temporary artifacts for a failed or cancelled video task."""
     clean_job_dir(job_dir, keep_intermediate)
+    return cleanup_pending_task(paths, task)
+
+
+def cleanup_pending_task(paths, task):
+    """清除取消、拒绝入队和失败任务专属的占位与输入。"""
+    from backend.services.reconstruction_materials import cleanup_materials
+
+    cleanup_materials(paths, task)
+    reconstruction_projects.delete_project(paths, task.get('output_name'), task)
     removed = cleanup_unfinished_model_assets(paths, task)
     try:
         model_gallery.delete_uploaded_source_video(paths, task)
@@ -1664,13 +1700,31 @@ def run_brush_training_stage(task_manager, task_id, task, job_dir, data_dir, tra
     executable = brush_engine.find_brush_executable()
     if not executable:
         return 'failed', None, ERROR_BRUSH_UNAVAILABLE, 'The pinned Brush CLI is not installed.'
+    reconstruction_progress.report(task_manager, task_id, 'dataset')
     dataset_dir = os.path.join(train_dir, 'dataset')
-    dataset = brush_engine.prepare_brush_dataset(data_dir, dataset_dir)
+    dataset = brush_engine.prepare_brush_dataset(data_dir, dataset_dir, fixed_alignment=task.get('_fixed_alignment'))
     task.setdefault('details', {})['up_alignment'] = dataset['up_alignment']
     task['details']['viewer_camera'] = brush_engine.build_brush_viewer_camera(dataset_dir)
-    profile['brush_max_splats'] = max(int(profile['brush_max_splats']), int(dataset['sfm_points']))
+    if profile.get('native_camera'):
+        if task.get('parent_project_id'):
+            initial = Path(job_dir) / 'parent.ply'
+            initial_stats = brush_engine.validate_brush_ply(initial)
+            if initial_stats['vertex_count'] != task['_parent_points']:
+                raise reconstruction_projects.UnavailableProject('Invalid original PLY')
+            os.replace(initial, Path(dataset_dir) / 'init.ply')
+        brush_engine.plan_training_budget(
+            dataset, profile, task['quality'], initial_count=task.get('_parent_points', 0),
+            alpha_pixels=task.get('_alpha_pixels'),
+        )
+    else:
+        profile['brush_max_splats'] = max(int(profile['brush_max_splats']), int(dataset['sfm_points']))
     for attempt in range(2):
         output_dir = os.path.join(train_dir, f'brush-{attempt + 1}')
+        reconstruction_progress.report(
+            task_manager, task_id, 'train', iterations=profile['max_num_iterations'], training_attempt=attempt + 1,
+            training_width=profile['max_resolution'], max_splats=profile['brush_max_splats'],
+            splats=profile.get('initial_splats', dataset['sfm_points']),
+        )
         os.makedirs(output_dir, exist_ok=True)
         command = brush_engine.build_brush_train_command(executable, dataset_dir, output_dir, profile)
         return_code, lines, cancelled = run_command(
@@ -1685,13 +1739,18 @@ def run_brush_training_stage(task_manager, task_id, task, job_dir, data_dir, tra
                 return 'failed', None, ERROR_OUTPUT_MISSING, 'Brush completed without a final PLY.'
             stats = brush_engine.validate_brush_ply(exported_ply)
             task.setdefault('details', {})['output_stats'] = stats
+            reconstruction_progress.report(task_manager, task_id, 'export', splats=stats['vertex_count'],
+                                           iteration=profile['max_num_iterations'])
             update_task(task_manager, task_id, stage='video_export', progress=STAGE_PROGRESS['video_export'])
             return 'ok', exported_ply, None, None
         if attempt == 0 and contains_oom(''.join(lines)):
             previous = {'max_resolution': profile['max_resolution'], 'max_splats': profile['brush_max_splats']}
             if task.get('quality') == 'preview':
                 profile['max_resolution'] = max(640, round(profile['max_resolution'] * 0.75))
-            profile['brush_max_splats'] = max(int(dataset['sfm_points']), round(profile['brush_max_splats'] * 0.67))
+            floor = int(profile.get('initial_splats') or dataset['sfm_points'])
+            profile['brush_max_splats'] = max(floor, round(profile['brush_max_splats'] * 0.67))
+            if task.get('quality') != 'preview' and profile['brush_max_splats'] >= previous['max_splats']:
+                return 'failed', None, ERROR_OOM, 'The starting model does not fit in GPU memory.'
             task.setdefault('details', {})['brush_oom_retry'] = {
                 'previous': previous, 'max_resolution': profile['max_resolution'],
                 'max_splats': profile['brush_max_splats'],
@@ -1704,6 +1763,87 @@ def run_brush_training_stage(task_manager, task_id, task, job_dir, data_dir, tra
         code, message = build_failure_message(return_code, lines)
         return 'failed', None, code, message
     return 'failed', None, ERROR_OOM, 'Brush could not fit this reconstruction in GPU memory.'
+
+
+def stabilize_orbit_export(task, train_dir, export_dir, exported_ply):
+    """仅对有原件留存的极致自动拍摄生成副本，环境模式保持原样。"""
+    details = task['details']
+    if not (task.get('quality') == 'extreme' and task.get('mode') == 'auto'
+            and details['resource_profile'].get('native_camera') and details.get('viewer_camera')
+            and task.get('_view_groups') and task.get('retain_project', True)):
+        return exported_ply
+    try:
+        dataset = brush_engine.inspect_colmap_models(Path(train_dir) / 'dataset')
+        poses = brush_engine._read_colmap_poses(Path(dataset['model_dir']), dataset['model_format'])
+        stable = str(Path(export_dir) / 'splat-stable.ply')
+        report = brush_engine.stabilize_orbit_opacity(exported_ply, stable, poses, details['viewer_camera'])
+        groups = task['_view_groups']
+        if (report.get('reason') == 'uncertain_extent' and dataset['model_format'] == 'bin'
+                and len(groups) == 1 and groups[0].get('kind') == 'video'
+                and not task.get('parent_project_id') and len(set(dataset['camera_ids'])) == 1):
+            camera = brush_engine.read_cameras(dataset['model_dir'])[dataset['camera_ids'][0]]
+            report = reconstruction_opacity.stabilize_forward_opacity(
+                exported_ply, stable, poses, details['viewer_camera'], camera,
+            )
+        details['orbit_opacity'] = report
+        if report['applied']:
+            task['_raw_orbit_ply'] = exported_ply
+            return stable
+    except (OSError, ValueError, TypeError, KeyError, ImportError) as exc:
+        runtime.log('WARN', f'Keeping unmodified Brush output after opacity adjustment failed: {exc}')
+        details['orbit_opacity'] = {'applied': False, 'reason': 'export_error'}
+    return exported_ply
+
+
+def refit_forward_export(task_manager, task_id, task, job_dir, train_dir, stable):
+    """抑制近镜遮挡后在同一组训练帧上恢复颜色。失败保留已验证的副本，取消则不发布。"""
+    details = task['details']
+    report = details.get('orbit_opacity', {})
+    if report.get('method') != 'forward' or not report.get('applied'):
+        return stable
+    stats = details['output_stats']
+    count = stats['vertex_count']
+    if report['near_candidates'] < max(16, count // 10000) or stats['sh_degree'] != 3:
+        return stable
+    profile = details['resource_profile']
+    base = profile['max_num_iterations']
+    steps = brush_engine.FORWARD_REFIT_STEPS
+    dataset = Path(train_dir) / 'dataset'
+    initial = dataset / 'init.ply'
+    output = Path(train_dir) / 'brush-refit'
+    executable = brush_engine.find_brush_executable()
+    if not executable or initial.exists() or initial.is_symlink():
+        return stable
+    try:
+        output.mkdir()
+        # 训练目录属于本任务。仅复制已修正副本，保留主训练导出和可回退的副本。
+        with open(stable, 'rb') as source, initial.open('xb') as destination:
+            shutil.copyfileobj(source, destination)
+        command = brush_engine.build_forward_refit_command(executable, dataset, output, profile, count)
+        reconstruction_progress.report(task_manager, task_id, 'train', iteration=base, iterations=base + steps,
+                                       _iteration_offset=base)
+        code, _, cancelled = run_command(
+            task_manager, task_id, command, cwd=job_dir, stage='video_export',
+            progress=STAGE_PROGRESS['video_export'], profile=profile,
+        )
+        if cancelled or is_task_cancelled(task_manager, task_id):
+            raise InterruptedError
+        candidate = brush_engine.find_brush_output(output) if code == 0 else None
+        if not candidate:
+            raise ValueError('No complete refit export')
+        final = brush_engine.validate_brush_ply(candidate)
+        if final['vertex_count'] != count or final['sh_degree'] != stats['sh_degree']:
+            raise ValueError('Unexpected refit size or SH degree')
+        report['refit_steps'] = steps
+        reconstruction_progress.report(task_manager, task_id, 'export', iteration=base + steps)
+        return candidate
+    except InterruptedError:
+        raise
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        report['refit_skipped'] = True
+        reconstruction_progress.report(task_manager, task_id, 'export', iteration=base, iterations=base)
+        runtime.log('WARN', f'Using stabilized export after short Brush refit failed: {exc}')
+        return stable
 
 
 def publish_video_ply(source_path, output_path):
@@ -1737,6 +1877,11 @@ def run_video_reconstruction_task(task_manager, task_id, task):
         engine=engine,
     )
     task.setdefault("details", {})["resource_profile"] = profile
+    if has_native_camera_support(task['details'].get('dependencies', {})):
+        profile.update(native_camera=True, gpu_memory_mib=gpu_memory_mib())
+        if task.get('quality') == 'extreme':
+            profile.update(brush_growth_stop_iter=24000, brush_growth_grad_threshold=0.0015,
+                           brush_growth_select_fraction=0.15)
 
     def cleanup_failed():
         cleanup_failed_task_artifacts(task_manager.paths, task, job_dir, keep_intermediate)
@@ -1745,6 +1890,11 @@ def run_video_reconstruction_task(task_manager, task_id, task):
         os.makedirs(folder, exist_ok=True)
 
     try:
+        if task.get('materials') and not profile.get('native_camera'):
+            update_task(task_manager, task_id, status="failed", error_code=ERROR_BRUSH_UNAVAILABLE,
+                        error='Install the current OOOBrush and COLMAP packages to use multi-view reconstruction.')
+            cleanup_failed()
+            return
         if is_task_cancelled(task_manager, task_id):
             cleanup_failed()
             return
@@ -1755,6 +1905,7 @@ def run_video_reconstruction_task(task_manager, task_id, task):
             progress=STAGE_PROGRESS["video_prepare"],
             stage="video_prepare",
         )
+        reconstruction_progress.report(task_manager, task_id, 'prepare', iterations=profile['max_num_iterations'])
 
         if task.get("mode") == "object":
             add_object_mode_warning(task)
@@ -1774,17 +1925,25 @@ def run_video_reconstruction_task(task_manager, task_id, task):
             task_manager, task_id, task, job_dir, data_dir, profile, run_command, build_video_process_env(),
         )
         task.setdefault('details', {})['geometry'] = geometry_report
+        if geometry_report:
+            final = geometry_report if geometry_report.get('usable') else (geometry_report.get('attempts') or [{}])[-1]
+            reconstruction_progress.report(
+                task_manager, task_id, registered_views=final.get('registered_frames'),
+                prepared_views=final.get('extracted_frames'), sfm_points=final.get('sfm_points'),
+                registered_new=final.get('added_registered'), camera_count=final.get('camera_count'),
+                solver=(final.get('solver') or {}).get('global_ba'), initialization=final.get('initialization'),
+            )
         if geometry_status == 'ok':
             data_dir = chosen_data_dir
             geometry_code, geometry_message = None, None
-            if geometry_report['registration_ratio'] < 0.8:
+            if min(geometry_report['registration_ratio'], geometry_report.get('added_registration_ratio', 1)) < 0.8:
                 task['details'].setdefault('warnings', []).append({
                     'code': 'video_reconstruction_geometry_incomplete',
-                    'message': 'Some video views could not be registered; inspect the reconstruction report.',
+                    'message': 'Some views could not be registered. Inspect the reconstruction report.',
                 })
         elif geometry_status == 'quality_failed':
             geometry_code = ERROR_GEOMETRY_INSUFFICIENT
-            geometry_message = 'Too few video views were aligned reliably; training was stopped before spending more time.'
+            geometry_message = 'Too few overlapping views could be aligned reliably. Training was stopped.'
         elif geometry_status == 'cancelled':
             geometry_code, geometry_message = None, None
         else:
@@ -1813,7 +1972,14 @@ def run_video_reconstruction_task(task_manager, task_id, task):
             cleanup_failed()
             return
 
-        output_ply = exported_ply
+        raw_stats = task['details'].get('output_stats')
+        output_ply = stabilize_orbit_export(task, train_dir, export_dir, exported_ply)
+        try:
+            output_ply = refit_forward_export(task_manager, task_id, task, job_dir, train_dir, output_ply)
+        except InterruptedError:
+            update_task(task_manager, task_id, status='cancelled', error=None)
+            cleanup_failed()
+            return
         if should_apply_focused_cleanup(task):
             focused_ply = os.path.join(export_dir, "splat-focused.ply")
             object_focus = None
@@ -1865,11 +2031,40 @@ def run_video_reconstruction_task(task_manager, task_id, task):
                 })
                 append_task_log(task_manager, task_id, f"Focused cleanup failed: {exc}")
 
+        if is_task_cancelled(task_manager, task_id):
+            cleanup_failed()
+            return
+        if output_ply != exported_ply:
+            task['details']['output_stats'] = brush_engine.validate_brush_ply(output_ply)
         os.makedirs(task_manager.paths.output_folder, exist_ok=True)
         publish_video_ply(output_ply, task["output_path"])
         persist_video_model_assets(task_manager.paths, task)
+        if task.get('_view_groups') and task.get('retain_project', True):
+            reconstruction_progress.report(task_manager, task_id, 'project')
+            try:
+                reconstruction_projects.save_project(
+                    task_manager.paths, task, data_dir, lambda: is_task_cancelled(task_manager, task_id),
+                )
+            except InterruptedError:
+                cleanup_failed()
+                return
+            except OSError as exc:
+                # 项目缓存无空间时保留已经完整验证并发布的 PLY。
+                if task.get('_raw_orbit_ply') and not keep_intermediate:
+                    os.replace(task['_raw_orbit_ply'], task['output_path'])
+                    task['details']['output_stats'] = raw_stats
+                    report = task['details']['orbit_opacity']
+                    report.update(applied=False, reason='archive_unavailable')
+                    report.pop('refit_steps', None)
+                runtime.log('WARN', f'Could not save reconstruction project for {task_id}: {exc}')
+                task['details'].setdefault('warnings', []).append({
+                    'code': 'video_reconstruction_project_save_failed',
+                    'message': 'Model saved. The working data for future reshoots could not be retained.',
+                })
+            prepare_video_model_assets(task_manager.paths, task, generate_thumbnail=False)
 
         spz_error = None
+        reconstruction_progress.report(task_manager, task_id, 'spz')
         update_task(
             task_manager,
             task_id,
@@ -1877,7 +2072,9 @@ def run_video_reconstruction_task(task_manager, task_id, task):
             stage="video_compress_spz",
         )
         try:
-            task_manager.spz_converter(task["output_path"], task["spz_path"])
+            converter = (task_manager.extreme_spz_converter if task.get('quality') == 'extreme'
+                         else task_manager.spz_converter)
+            converter(task["output_path"], task["spz_path"])
         except Exception as exc:
             spz_error = str(exc)
             append_task_log(task_manager, task_id, f"SPZ conversion failed: {spz_error}")
@@ -1898,6 +2095,9 @@ def run_video_reconstruction_task(task_manager, task_id, task):
             error_code=ERROR_SPZ_FAILED if spz_error else None,
             completed_at=time.time(),
         )
+        if is_task_cancelled(task_manager, task_id):
+            cleanup_failed()
+            return
         # 完成状态结算最后阶段耗时后再保存精简报告，清理帧图也不会丢失诊断。
         try:
             model_gallery.write_model_metadata(task_manager.paths, task['output_name'], build_video_model_metadata(task))
@@ -1911,6 +2111,16 @@ def run_video_reconstruction_task(task_manager, task_id, task):
         except Exception as exc:
             runtime.log('WARN', f'Model asset catalog sync failed after video task {task_id}: {exc}')
         clean_job_dir(job_dir, keep_intermediate)
+        from backend.services.reconstruction_materials import cleanup_materials
+        cleanup_materials(task_manager.paths, task)
+    except reconstruction_projects.UnavailableProject:
+        update_task(task_manager, task_id, status='failed', error_code='video_reconstruction_project_unavailable',
+                    error='The original model or its reconstruction project is unavailable or changed.')
+        cleanup_failed()
+    except MemoryError:
+        update_task(task_manager, task_id, status='failed', error_code=ERROR_OOM,
+                    error='The reconstruction exceeds the available memory budget.')
+        cleanup_failed()
     except video_geometry.InvalidVideoError as exc:
         update_task(task_manager, task_id, status='failed', error=str(exc), error_code=ERROR_INVALID_VIDEO)
         cleanup_failed()

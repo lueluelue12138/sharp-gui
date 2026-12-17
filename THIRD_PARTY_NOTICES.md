@@ -14,6 +14,17 @@ Their dependency license/notice files and package identities are preserved under
 便携包使用预构建前端，不携带 Node.js 开发依赖；依赖的许可证、声明及组件标识保留在
 `.sharp-gui-tools/frontend-licenses/`，独立分享查看器另保留 `frontend/dist/share/LICENSES.txt`。
 
+## Multi-view reconstruction / 多视角重建
+
+The optional Windows video runtime uses the following pinned releases. Keep their license files and component notices with the distributed tools.
+
+| Project | Windows x64 archive SHA-256 | Local notices |
+|---|---|---|
+| [OOOBrush ooo-v1.2.0](https://github.com/ooolabdev/OOOBrush/releases/tag/ooo-v1.2.0) | `7ef66f2109c0f2df4e1411dd6c2bd4ef85a68805a0ed2fc42301cf9b2f841a8a` | `.sharp-gui-tools/brush/ooo-v1.2.0/` includes LICENSE.txt, THIRD_PARTY_NOTICES.txt and upstream-release/ |
+| [OOOSplat COLMAP 4.2.1-runtime.2](https://github.com/ooolabdev/ooosplat-colmap/releases/tag/colmap-4.2.1-runtime.2) | `7f9e850fee97808a9298c1a442202ba56e4ac4c51e4a587c1c0e9c4b356e650c` | `.sharp-gui-tools/colmap/` includes licenses/, BUNDLED-COMPONENTS.json, BUILD-INFO.json and SHA256SUMS |
+
+Sharp GUI references the [OOOSplat fine splat budget](https://github.com/ooolabdev/ooosplat/blob/0.9.1/docs/FINE_SPLAT_BUDGET.md) for estimating model capacity. The application launches the native engine CLIs. The OOOSplat application and benchmark datasets are separate from Sharp GUI.
+
 ## Bundled MinGit / 内置 MinGit
 
 Windows full portable bundles produced by the self-update bootstrap release and later include the following unmodified standard x64 MinGit distribution for non-interactive code updates:
