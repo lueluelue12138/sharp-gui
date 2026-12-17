@@ -1,10 +1,12 @@
 import type { SparkRenderer, SplatMesh } from '@sparkjsdev/spark';
 import * as THREE from 'three';
 
-// Keep the native framebuffer, all centers, SH and depth sorting. Limit only
-// the faint outer tails while orbiting. The radius cap scales with sigma to
-// avoid enlarging the footprint of oversized, near-camera splats.
-export function createPreviewSchedule(spark: SparkRenderer) {
+// Prefer a separate background pass when overdraw is concentrated at
+// distance. Otherwise scale the radius cap with sigma during slow motion.
+export function createPreviewSchedule(
+  spark: SparkRenderer,
+  selectBackground?: (mesh: SplatMesh | null, camera: THREE.PerspectiveCamera, canMeasure: boolean) => boolean,
+) {
   const fullSigma = spark.maxStdDev;
   const fullRadius = spark.maxPixelRadius;
   const position = new THREE.Vector3();
@@ -17,6 +19,7 @@ export function createPreviewSchedule(spark: SparkRenderer) {
   let motionStart = 0;
   let intervals = 0;
   let busy = false;
+  let layered = false;
   let lastWidth = 0;
   let lastHeight = 0;
 
@@ -43,18 +46,25 @@ export function createPreviewSchedule(spark: SparkRenderer) {
     if (moved && !continuous && !swapped && !resized) {
       // Sample full-quality frames first. Keep fast scenes at full quality
       // and latch the optimization for a slow gesture to avoid oscillation.
-      if (movingUntil && ++intervals >= 4 && now - motionStart > intervals * 17) busy = true;
+      if (movingUntil && ++intervals >= 4) {
+        if (now - motionStart > intervals * 17) busy = true;
+        intervals = 0;
+        motionStart = now;
+      }
       movingUntil = now + 90;
     }
 
     const interactive = movingUntil > now && model && model.numSplats >= 750_000;
-    const sigma = interactive && busy && preset === 'balanced' ? 2.42
+    const allowLayers = interactive && (preset === 'performance' || preset === 'balanced');
+    const useLayers = selectBackground?.(allowLayers ? model : null, camera, busy || preset === 'performance') ?? false;
+    const sigma = useLayers ? fullSigma : interactive && busy && preset === 'balanced' ? 2.42
       : interactive && preset === 'performance' ? 2.27 : fullSigma;
-    if (continuous || swapped || moved || version !== (model?.version ?? -1) || resized
+    if (continuous || swapped || moved || version !== (model?.version ?? -1) || resized || layered !== useLayers
       || spark.sortDirty || spark.sorting || spark.dirty || sigma !== spark.maxStdDev) {
       lastChange = now;
     }
     spark.maxStdDev = sigma;
+    layered = useLayers;
     spark.maxPixelRadius = fullRadius * (sigma / fullSigma);
     if (moved) {
       position.copy(camera.position);

@@ -11,6 +11,7 @@ import { resolveViewerOrientation } from './viewerOrientation.js';
 import { detectImportedModelOrientation, hasMlSharpPlyHeader } from './importedModelPreview.js';
 import { estimateOpeningView, getLocalBounds, lensFieldOfView, measureShape } from './viewerFraming.js';
 import { createPreviewSchedule } from './viewerRender.js';
+import { createBackgroundPass } from './viewerBackground.js';
 import { createViewerCache } from './viewerCache.js';
 import type { SparkRenderer, SplatMesh } from '@sparkjsdev/spark';
 import {
@@ -32,6 +33,115 @@ const cameraHint: ViewerCameraHint = {
   position: [1, 2, 3], target: [1, 2, 6], up: [0, 1, 0],
   fov_y_degrees: 50, aspect: 16 / 9,
 };
+
+describe('large scene motion rendering', () => {
+  const vertex = `void main() {
+    ivec2 orderingCoord = ivec2((gl_InstanceID >> 2) & 4095, gl_InstanceID >> 14);
+    uint splatIndex = texelFetch(ordering, orderingCoord, 0)[gl_InstanceID & 3];
+  }`;
+
+  function setup(vertexShader = vertex) {
+    const camera = new THREE.PerspectiveCamera(50, 16 / 9, 0.02, 2400);
+    const scene = new THREE.Scene();
+    const geometry = new THREE.InstancedBufferGeometry();
+    const viewport = new THREE.Vector4(0, 0, 1280, 720);
+    const draws: number[][] = [];
+    const count = 1956937;
+    const renderer = {
+      autoClear: true, xr: { isPresenting: false }, domElement: { width: 1920, height: 1080 },
+      getRenderTarget: () => null, getPixelRatio: () => 1.5,
+      compile() {}, copyFramebufferToTexture() {},
+      getViewport: (v: THREE.Vector4) => v.copy(viewport),
+      setViewport(x: number | THREE.Vector4, y: number, w: number, h: number) {
+        if (typeof x === 'number') viewport.set(x, y, w, h);
+        else viewport.copy(x);
+      },
+      render(object: THREE.Object3D) {
+        if (object !== scene) return;
+        spark.onBeforeRender(spark.renderer, scene, camera);
+        draws.push([spark.material.uniforms.firstSplat?.value ?? 0, geometry.instanceCount, viewport.z]);
+      },
+    };
+    const before = () => { geometry.instanceCount = count; };
+    const spark = { geometry, renderer, material: new THREE.ShaderMaterial({ vertexShader }),
+      activeSplats: count, autoUpdate: true, premultipliedAlpha: true, sortRadial: true, onBeforeRender: before,
+      maxStdDev: Math.sqrt(8), maxPixelRadius: 512 } as unknown as SparkRenderer;
+    const mesh = { id: 1, matrixWorld: new THREE.Matrix4(), numSplats: count, packedSplats: {
+      numSplats: count,
+      getSplat: (i: number) => ({
+        center: new THREE.Vector3(0, 0, i < count / 32 ? -8 : -2),
+        scales: new THREE.Vector3().setScalar(i < count / 32 ? 0.4 : 0.001), opacity: 1,
+      }),
+    } } as unknown as SplatMesh;
+    return { spark, mesh, camera, scene, viewport, draws, renderer, before, pass: createBackgroundPass(spark) };
+  }
+
+  it('draws an exact partition at fractional DPR, restores a full idle frame and invalidates stale estimates', () => {
+    const { spark, mesh, camera, scene, draws, pass } = setup();
+    assert.equal(pass.select(mesh, camera, false), false);
+    assert.equal(pass.select(mesh, camera, true), true);
+    pass.render(scene, camera);
+    assert.equal(pass.select(null, camera, false), false);
+    pass.render(scene, camera);
+    const cut = Math.floor(mesh.numSplats / 32);
+    assert.deepEqual(draws, [[0, cut, 320], [cut, mesh.numSplats - cut, 1280], [0, mesh.numSplats, 1280]]);
+    assert.equal(spark.material.vertexShader.match(/gl_InstanceID \+ firstSplat/g)?.length, 3);
+    assert.equal(pass.select(mesh, camera, false), true);
+    camera.position.x = 2;
+    assert.equal(pass.select(mesh, camera, false), false);
+    camera.position.x = 0;
+    camera.rotateY(Math.PI);
+    assert.equal(pass.select(mesh, camera, true), false);
+    pass.dispose();
+  });
+
+  it('restores GPU state on failure and avoids unsupported shaders, partial loads and fine backgrounds', () => {
+    const { spark, mesh, camera, scene, viewport, renderer, before, pass } = setup();
+    spark.activeSplats--;
+    assert.equal(pass.select(mesh, camera, true), false);
+    spark.activeSplats++;
+    assert.equal(pass.select(mesh, camera, true), true);
+    renderer.copyFramebufferToTexture = () => { throw new Error('copy failed'); };
+    assert.throws(() => pass.render(scene, camera), /copy failed/);
+    assert.equal(spark.onBeforeRender, before);
+    assert.equal(spark.autoUpdate && renderer.autoClear, true);
+    assert.equal(spark.material.uniforms.firstSplat.value, 0);
+    assert.equal(viewport.z, 1280);
+    const fine = setup();
+    const packed = fine.mesh.packedSplats!;
+    const sample = packed.getSplat.bind(packed);
+    packed.getSplat = i => i < fine.mesh.numSplats / 32
+      ? { ...sample(i), scales: new THREE.Vector3(2, 0.023, 0.001) }
+      : { ...sample(i), opacity: 0 };
+    assert.equal(fine.pass.select(fine.mesh, camera, true), false);
+    const other = setup('void main() {}');
+    assert.equal(other.pass.select(mesh, camera, true), false);
+    assert.equal(other.spark.material.vertexShader, 'void main() {}');
+    pass.dispose();
+    fine.pass.dispose();
+    other.pass.dispose();
+  });
+
+  it('enables layering only on slow gestures or performance mode and clears it for noninteractive views', () => {
+    const { spark, mesh, camera, scene, draws, pass } = setup();
+    const schedule = createPreviewSchedule(spark, pass.select);
+    const frame = (t: number, mode = 'balanced', continuous = false) => {
+      camera.position.x += 0.001;
+      schedule(t, camera, mesh, mode, continuous, 1920, 1080);
+      draws.length = 0;
+      pass.render(scene, camera);
+      return draws.length;
+    };
+    for (let t = 0; t <= 80; t += 20) assert.equal(frame(t), 1);
+    assert.equal(frame(100), 2);
+    assert.equal(spark.maxStdDev, Math.sqrt(8));
+    assert.equal(frame(110, 'detail'), 1);
+    assert.equal(frame(120, 'performance', true), 1);
+    assert.equal(frame(130, 'performance'), 2);
+    assert.equal(frame(140, 'manual'), 1);
+    pass.dispose();
+  });
+});
 
 describe('preview framing and motion', () => {
   function imageSample(i: number) {

@@ -13,6 +13,7 @@ import {
 } from '@/constants/spark';
 import { estimateOpeningView, getLocalBounds, lensFieldOfView } from '@/utils/viewerFraming';
 import { createPreviewSchedule } from '@/utils/viewerRender';
+import { createBackgroundPass } from '@/utils/viewerBackground';
 import { createViewerCache, modelValidator } from '@/utils/viewerCache';
 import { DEFAULT_CAMERA_CONFIG } from '@/utils/camera';
 import {
@@ -632,6 +633,7 @@ export const useViewer = (
     let isDisposed = false;
 
     const listeners = new AbortController();
+    let background: ReturnType<typeof createBackgroundPass> | undefined;
     const initViewer = () => {
       if (isDisposed) return; // Prevent re-initialization if already disposed
       if (!containerRef.current) return; // Ensure container still exists
@@ -700,7 +702,10 @@ export const useViewer = (
           coneFoveate: effectivePreset.coneFoveate,
         });
         scene.add(sparkRenderer);
-        const shouldRender = createPreviewSchedule(sparkRenderer);
+        const pass = createBackgroundPass(sparkRenderer);
+        background = pass;
+        const shouldRender = createPreviewSchedule(sparkRenderer, (mesh, eye, canMeasure) =>
+          pass.select(viewerRef.current?.orientationMode === 'y-front' ? mesh : null, eye, canMeasure));
 
         // Render loop
         renderer.setAnimationLoop(() => {
@@ -736,7 +741,7 @@ export const useViewer = (
             || renderer.xr.isPresenting || state.isLodEnabled || state.usedRadLastLoad);
           if (shouldRender(now, camera, activeMesh ?? null, state.isHighFidelity ? 'detail' : state.quickPresetMode,
             continuous, renderer.domElement.width, renderer.domElement.height)) {
-            renderer.render(scene, overview?.camera ?? camera);
+            pass.render(scene, overview?.camera ?? camera);
           }
         });
 
@@ -954,6 +959,7 @@ export const useViewer = (
       unsubscribeInteraction();
       resizeObserver.disconnect();
       listeners.abort();
+      background?.dispose();
 
       const ctx = viewerRef.current;
       if (ctx) {
