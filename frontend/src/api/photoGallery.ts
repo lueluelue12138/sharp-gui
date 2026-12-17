@@ -7,10 +7,31 @@ import type {
   PhotoGalleryCacheClearScope,
   PhotoGalleryCacheStats,
   PhotoConversionResponse,
+  PhotoItem,
   PhotoMediaType,
   PhotoListResponse,
   PhotoUploadResponse,
 } from '@/types';
+
+export function getGalleryVideoSources(photo: PhotoItem | null) {
+  if (photo?.media_type !== 'video') return null;
+  return {
+    original: photo.playback_url ?? photo.preview_url,
+    remux: photo.remux_url,
+    audio: photo.audio_stream_url ?? null,
+  };
+}
+
+export async function openGalleryVideoStream(source: string, time: number, signal: AbortSignal) {
+  const url = new URL(source, location.href);
+  url.searchParams.set('start', time.toFixed(3));
+  const response = await fetch(url, { signal, credentials: 'same-origin' });
+  if (!response.ok || !response.body || !response.headers.get('Content-Type')?.startsWith('video/mp4')) {
+    await response.body?.cancel();
+    throw new Error('Cannot open remuxed video');
+  }
+  return response.body.getReader();
+}
 
 export async function fetchPhotoAlbums(): Promise<PhotoAlbumsResponse> {
   return apiGet<PhotoAlbumsResponse>('/api/photo-albums');

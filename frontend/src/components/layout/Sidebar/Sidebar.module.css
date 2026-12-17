@@ -135,6 +135,10 @@
     /* Enforce min height */
 }
 
+.uploadBtn + .uploadBtn {
+    margin-top: 8px;
+}
+
 .viewTabs {
     display: grid;
     grid-template-columns: 1fr 1fr;

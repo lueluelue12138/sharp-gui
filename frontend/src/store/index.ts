@@ -1,1 +1,1 @@
-export { useAppStore } from './useAppStore';
+export { selectCanGenerateModels, useAppStore } from './useAppStore';

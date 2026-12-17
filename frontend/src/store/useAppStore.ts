@@ -31,6 +31,7 @@ import type {
   ModelFormat,
   PhotoAlbum,
   PhotoItem,
+  ReconstructionSelection,
   ModelSourceLink,
   PhotoMediaCounts,
   PhotoMediaType,
@@ -77,7 +78,7 @@ const DEFAULT_MODEL_ASSET_COUNTS: ModelAssetListCounts = {
 };
 const DEFAULT_MODEL_ASSET_BATCH_SIZE = 12;
 const DEFAULT_VIDEO_RECONSTRUCTION_CONFIG: VideoReconstructionConfig = {
-  default_quality: 'high',
+  default_quality: 'extreme',
   default_engine: 'brush',
   vram_budget: '12gb',
   keep_intermediate_files: false,
@@ -477,6 +478,7 @@ interface AppState {
   previewPhoto: PhotoItem | null;
   videoReconstructionDialogOpen: boolean;
   videoReconstructionTarget: PhotoItem | null;
+  reconstructionSelection: ReconstructionSelection | null;
   videoReconstructionFileTarget: File | null;
   videoReconstructionDependencies: VideoReconstructionDependencies | null;
   videoReconstructionConfig: VideoReconstructionConfig;
@@ -590,6 +592,7 @@ interface AppState {
   setPreviewPhoto: (item: PhotoItem | null) => void;
   openVideoReconstructionDialog: (item: PhotoItem) => void;
   openVideoReconstructionFileDialog: (file: File) => void;
+  openMaterialReconstructionDialog: (selection?: ReconstructionSelection) => void;
   closeVideoReconstructionDialog: () => void;
   setVideoReconstructionStatus: (
     dependencies: VideoReconstructionDependencies | null,
@@ -638,6 +641,11 @@ interface AppState {
   setLocalAccess: (isLocal: boolean) => void;
   setAuthStatus: (status: AuthStatusResponse) => void;
   setAuthPermissionError: (message: string | null) => void;
+}
+
+export function selectCanGenerateModels(state: AppState): boolean {
+  return state.isOwnerAccess || Boolean(state.isAuthenticated && state.authStatus?.access_control_enabled
+    && state.authStatus.allow_remote_generation);
 }
 
 export const useAppStore = create<AppState>((set, get) => ({
@@ -715,6 +723,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   previewPhoto: null,
   videoReconstructionDialogOpen: false,
   videoReconstructionTarget: null,
+  reconstructionSelection: null,
   videoReconstructionFileTarget: null,
   videoReconstructionDependencies: null,
   videoReconstructionConfig: { ...DEFAULT_VIDEO_RECONSTRUCTION_CONFIG },
@@ -1249,16 +1258,25 @@ export const useAppStore = create<AppState>((set, get) => ({
   setPreviewPhoto: (item) => set({ previewPhoto: item }),
   openVideoReconstructionDialog: (item) => set({
     videoReconstructionDialogOpen: true,
+    reconstructionSelection: null,
     videoReconstructionTarget: item,
     videoReconstructionFileTarget: null,
   }),
   openVideoReconstructionFileDialog: (file) => set({
     videoReconstructionDialogOpen: true,
+    reconstructionSelection: null,
     videoReconstructionTarget: null,
     videoReconstructionFileTarget: file,
   }),
+  openMaterialReconstructionDialog: (selection = {}) => set({
+    videoReconstructionDialogOpen: true,
+    videoReconstructionTarget: null,
+    videoReconstructionFileTarget: null,
+    reconstructionSelection: selection,
+  }),
   closeVideoReconstructionDialog: () => set({
     videoReconstructionDialogOpen: false,
+    reconstructionSelection: null,
     videoReconstructionTarget: null,
     videoReconstructionFileTarget: null,
     videoReconstructionSubmitting: false,

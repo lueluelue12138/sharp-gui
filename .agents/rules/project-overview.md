@@ -57,7 +57,7 @@ sharp-gui/
 │   ├── config.py             #   config.json 读写与 access_control normalize
 │   ├── paths.py              #   PathContext：workspace/inputs/outputs/cache 派生
 │   ├── security/             #   LAN 门禁、权限矩阵、request hooks
-│   ├── services/             #   模型资产/本地媒体图库、视频重建、任务队列、自更新、导出、静态文件、文件夹选择
+│   ├── services/             #   模型资产/本地媒体图库、多图、视频与补拍重建、任务队列、自更新、导出、静态文件、文件夹选择
 │   └── routes/               #   auth/gallery/model_assets/photo_gallery/video_reconstruction/tasks/settings/updates/files/export/frontend
 ├── config.json               # 旧包配置，默认仅用于首次导入用户全局配置
 ├── install.sh / install.bat  # 一键安装脚本（Python/Git/CUDA/依赖/模型/证书）
@@ -108,7 +108,7 @@ sharp-gui/
 ├── outputs/                  # 生成的 3D 模型（.ply + 自动转换 .spz）
 ├── model-assets/             # 导入模型与模型资产封面缓存（位于 workspace_folder）
 ├── .model-asset-library/     # 模型资产索引与用户编辑信息（位于 workspace_folder）
-├── .video-reconstruction/    # 视频重建上传缓存、jobs 与中间文件（位于 workspace_folder）
+├── .video-reconstruction/    # 视频重建上传缓存、jobs 与独立补拍快照（位于 workspace_folder）
 ├── .photo-gallery-cache/     # 本地媒体图库 catalog、每相册索引、照片缩略图、视频 poster 与临时 ZIP（位于 workspace_folder）
 ├── openspec/                 # OpenSpec 变更与能力规格
 └── docs/                     # GitHub Pages 产品介绍页
@@ -138,6 +138,7 @@ Sharp GUI 没有数据库，所有持久化状态都落在文件系统。新增�
 | `{workspace}/.photo-gallery-cache/photo-gallery-*.zip` | 批量下载临时 ZIP | 响应结束后清理，启动/创建前可清理过期残留 |
 | `{workspace}/.photo-gallery-cache/index.json` | 旧版图库缓存索引 | 仅作为兼容迁移来源，不应新增依赖 |
 | `{workspace}/.video-reconstruction/jobs/` | 视频重建每任务工作目录 | 包含抽帧、位姿、训练、导出、中间日志；按保留策略清理 |
+| `{workspace}/.video-reconstruction/projects/` | 与模型绑定的私有补拍数据 | 包含工作图、稀疏模型、数据库和摘要，随所属模型删除 |
 | `{workspace}/.video-reconstruction/uploads/` | 拖入/上传视频的受控缓存 | 删除对应生成模型时可清理；本地相册源视频必须保持只读 |
 | `{workspace}/.sharp-gui.lock` | 工作区实例锁 | 运行时互斥文件；是否占用以操作系统文件锁为准，残留文件可复用且必须忽略提交 |
 
@@ -156,8 +157,9 @@ Sharp GUI 没有数据库，所有持久化状态都落在文件系统。新增�
 | `.sharp-gui-tools/colmap/` | 原生 COLMAP 程序、DLL 和插件 | 不依赖视频 Python 虚拟环境；不跟 workspace 切换 |
 | `ml-sharp/` | Apple ML-Sharp 引擎目录 | 上游依赖目录，不要修改内部文件 |
 | `update-manifest.json` | 更新协议、portable runtime revision、默认分支、最低 Git 与受支持包目标 | **受 Git 跟踪**；每个可更新目标必须包含，不得加入 `.gitignore` |
-| `.sharp-gui-update/` | 原子 `state.json`、最近检查目标、操作锁和有界诊断 | 安装级状态；不随 workspace 切换，代码更新/失败恢复期间保留，空闲时删除会丢失检查与操作记录 |
-| `.sharp-gui-tools/` | 固定 MinGit 与 `.sharp-gui-tools/brush/ooo-v1.0.0/` 的 Brush CLI | 工具安装器与便携包构建器拥有；保留来源、哈希和许可；代码更新/失败恢复不得替换或删除，不修改系统 PATH |
+| `.sharp-gui-update/` | 原子 `state.json`、最近检查目标、操作锁、有界诊断及不可变应用依赖集合 | 安装级状态；不随 workspace 切换，更新/失败恢复期间保留；删除依赖集合会导致应用无法加载锁定依赖 |
+| `.sharp-gui-upgrade/` | 正式 Release 轻量升级工具的固定 helper 与完整性清单 | 解压到安装根；忽略提交，禁止通过 `/files/` 暴露；不属于 workspace |
+| `.sharp-gui-tools/` | 固定 MinGit 与 `.sharp-gui-tools/brush/ooo-v1.2.0/` 的 Brush CLI | 工具安装器与便携包构建器拥有；保留来源、哈希和许可；代码更新/失败恢复不得替换或删除，不修改系统 PATH |
 | `.portable-build/`、`.portable-smoke/`、`.portable-venvs/`、`portable-dist/` | 本地便携包构建缓存和产物 | 构建输出，不属于源码 |
 
 维护要求：
@@ -180,8 +182,8 @@ Sharp GUI 没有数据库，所有持久化状态都落在文件系统。新增�
 - `update-manifest.json` 是代码更新许可的显式契约。任何进入 `main` 且可能成为 Latest 的提交，都必须包含可识别清单与已构建的 `frontend/dist/`，并保持 `defaultBranch`、`minimumGitVersion` 和 `supportedPortableTargets` 与实际发行物一致。
 - 改动更新状态格式、目标解析或事务协议且旧 updater 无法安全处理时，必须递增 `updateProtocolRevision`，并提供相应迁移或完整包边界。
 - 只要代码需要不同的嵌入式 Python、PyTorch/CUDA、视频重建环境、Brush CLI、COLMAP/ffmpeg 或其它不可由代码 checkout 安全替换的便携运行时，就必须在**同一个提交**递增 `portableRuntimeRevision`。不得仅凭 changed-files 推断兼容。
-- 引入固定 Brush CLI 将 `portableRuntimeRevision` 从 1 递增为 2；本机修复阶段不等于发布完成。发布此运行时变更前必须构建并验证新的完整便携包，旧包不能通过代码更新补齐依赖。
-- installed/target `portableRuntimeRevision` 不一致、清单缺失/非法或目标缺少已构建前端时，代码更新必须在 checkout 前拒绝并要求完整便携包；严禁静默修改大型运行时来绕过 revision gate。
+- 使用 OOOBrush `ooo-v1.2.0` 和 COLMAP `4.2.1-runtime.2` 的视频包需要 `portableRuntimeRevision` 8。发布前须独立验证完整便携包，旧包无法通过代码更新补齐原生依赖。
+- 基础运行环境必须符合目标 `portableCompatibility` 的显式基线和能力声明；历史目标未声明新规则时保留旧兼容判断。清单缺失/非法、基础能力不符或缺前端时在 checkout 前拒绝；应用小依赖走精确锁与隔离事务，不以数字不相等自动要求完整包。
 - Stable 只指受信任仓库中版本号最高的正式 `vX.Y.Z` 标签；Latest 只指该仓库 `main` 的精确提交。两者都只能应用后端最近解析并验证过的目标 SHA。
 
 ## 关键依赖版本
@@ -212,7 +214,7 @@ Sharp GUI 没有数据库，所有持久化状态都落在文件系统。新增�
 | plyfile | PLY 文件解析 |
 | ml-sharp (sharp CLI) | AI 推理引擎 |
 | ffmpeg / ffprobe | 视频重建抽帧、元数据、poster 和源视频缩略图 |
-| OOOBrush CLI 1.0.0 | 默认视频 3DGS 训练引擎；固定发布二进制与哈希，由 `tools/install_brush.py` 安装 |
+| OOOBrush ooo-v1.2.0 | 默认多视角 3DGS 训练引擎，固定发布二进制与哈希，由 `tools/install_brush.py` 安装。CLI 自报 1.0.0 |
 | 原生 COLMAP / FFmpeg / Brush | 当前唯一视频重建路线；主 ml-sharp 的 gsplat 仍用于图片推理 |
 | COLMAP | 两种视频路线的相机位姿与稀疏几何估计 |
 | pytest | 后端开发/重构验证（仅开发依赖，见 `requirements-dev.txt`） |
@@ -271,7 +273,7 @@ Sharp GUI 没有数据库，所有持久化状态都落在文件系统。新增�
 - 近期模型侧栏是资产库的辅助入口：可独立滚动增量查询，同时保持“近期模型/查看全部”和底部“储存占用”区域固定；按钮样式复用现有 hover/focus 图标按钮，不做共享胶囊背景。
 - 视频重建生成的模型也写入 `outputs/`，并额外写入同名 `.meta.json` 记录来源视频、模式、质量、引擎和受控源视频引用；前端不得看到绝对磁盘路径。
 - 视频生成模型应复用现有模型图库：缩略图优先使用源视频封面帧；hover 操作中可提供原视频预览入口；删除拖入视频生成的模型时可清理受控上传缓存，但不得删除本地相册原视频。
-- 视频重建目标环境为 Windows + NVIDIA RTX 5070 Ti Laptop GPU 12GB；Brush 集成使用合成数据验证链路，真实视频画质由用户试跑确认，其他平台或显卡需单独验证后再写入支持矩阵。
+- 视频重建目标环境为 Windows + NVIDIA RTX 5070 Ti Laptop GPU 12GB。合成数据用于回归，画质与速度对比须标注实际输入、引擎版本、硬件、评测方法和局限性。
 - 图库响应包含原图 URL、缩略图 URL、PLY/SPZ 大小与版本戳；缺失缩略图会在请求时限量修复。
 - React 图库使用虚拟滚动和缩略图加载状态，避免大量模型时滚动卡顿。
 - 本地媒体图库通过 `photo_gallery_roots_by_workspace` 配置多个目录，并**按工作目录分桶记忆**（键为归一化后的工作目录路径）；每个目录作为一个相册展示，图片缩略图或视频 poster 可作为封面。切换工作目录时只展示对应桶的相册，切回原目录即可恢复，与模型列表绑定 `{workspace}/outputs` 的行为一致；旧的顶层 `photo_gallery_roots` 会在启动或切换工作目录前自动迁移到对应桶。
@@ -291,16 +293,16 @@ Sharp GUI 没有数据库，所有持久化状态都落在文件系统。新增�
 默认 Brush 路线：
 
 ```
-本地相册视频 / 拖入视频
-  → ffprobe/ffmpeg 元数据与抽帧
-  → COLMAP 位姿估计与配准率检查
+相册或上传的照片、视频、混合素材、可选父模型
+  → ffprobe/ffmpeg 元数据与抽帧，照片 EXIF 校正和透明遮罩
+  → 特征检索、COLMAP 位姿估计与配准检查，补拍时校验原位姿
   → Brush CLI 高斯优化与 PLY 导出
   → 可选主体裁剪（仅显式 object）
   → 保留球谐系数的 ply_to_spz 压缩
   → outputs/ + 重建诊断 sidecar + 模型图库 + Spark Viewer
 ```
 
-当前只接入视频，不提供多图片任务入口。固定 Brush 安装目录为 `.sharp-gui-tools/brush/ooo-v1.0.0/`，原生 COLMAP 位于 `.sharp-gui-tools/colmap/`；缺依赖时显示诊断。
+固定 Brush 安装目录为 `.sharp-gui-tools/brush/ooo-v1.2.0/`，原生 COLMAP 位于 `.sharp-gui-tools/colmap/`。单视频使用已有接口，多视图与补拍使用 `/api/video-reconstructions/materials`。进度通过 `/api/tasks` 提供，任务详情支持键盘打开和实时更新。
 
 开发约束：
 
@@ -308,7 +310,7 @@ Sharp GUI 没有数据库，所有持久化状态都落在文件系统。新增�
 - `auto` / `environment` 模式保留原始导出几何；只有显式 `object` 才进行主体裁剪，并保留任务中的原始 PLY。
 - 视频统一使用 `brush`，后端 `auto` 仅作为 Brush 别名。旧配置自动迁移，显式 `stable` / `splatfacto` 请求拒绝。
 - Brush 的训练分辨率表示长边上限，不放大小图；依显存约束选档，不得再用隐含二次下采样降低实际训练像素。
-- 相机配准至少需要 8 帧、50% 配准率和非空稀疏点云；Brush 配准不完整时最多补密一次，仍不达标必须在训练前失败，50%～80% 应保留明确警告。
+- 视频至少配准 8 帧，含照片时至少配准 2 个视角。总配准率至少 50%，稀疏点云非空。补拍至少要有 1 个新视角加入原场景。最多进行一次扩大匹配或补密，低于 80% 应保留明确警告。
 - 重建摘要保存在输出 sidecar，记录资源参数、抽帧/注册帧数、配准率、阶段耗时和实际引擎；即使中间 jobs 被清理仍能用于诊断。
 - 依赖检测使用进程级异步缓存：后端启动后后台预热一次，Settings 可用 `refresh=1` 手动重扫；首页、模型页、普通弹窗和任务创建不得同步重复扫描外部工具。
 - Viewer 对视频重建模型的坐标适配应优先保持 camera/OrbitControls 的干净默认状态；当前策略是在模型侧隐藏预乘 orientation 修正视频形态 Y-front 模型，避免相机落入极点导致拖拽 roll。旧 ml-sharp 单图模型不得被该适配改变预览手感。

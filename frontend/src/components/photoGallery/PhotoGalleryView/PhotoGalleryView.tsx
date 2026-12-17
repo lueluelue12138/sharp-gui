@@ -125,6 +125,7 @@ export function PhotoGalleryView({ hidden, onPhotoTool }: { hidden?: boolean; on
     clearSelectedPhotos,
     setPreviewPhoto,
     openVideoReconstructionDialog,
+    openMaterialReconstructionDialog,
     upsertTasks,
     setCurrentPhotoAlbum,
   } = useAppStore(
@@ -153,6 +154,7 @@ export function PhotoGalleryView({ hidden, onPhotoTool }: { hidden?: boolean; on
       clearSelectedPhotos: state.clearSelectedPhotos,
       setPreviewPhoto: state.setPreviewPhoto,
       openVideoReconstructionDialog: state.openVideoReconstructionDialog,
+      openMaterialReconstructionDialog: state.openMaterialReconstructionDialog,
       upsertTasks: state.upsertTasks,
       setCurrentPhotoAlbum: state.setCurrentPhotoAlbum,
     })),
@@ -483,7 +485,7 @@ export function PhotoGalleryView({ hidden, onPhotoTool }: { hidden?: boolean; on
 
   const handleRefresh = useCallback(async () => {
     try {
-      if (currentAlbum && isLocalAccess && !currentAlbum.system) {
+      if (currentAlbum && !currentAlbum.system) {
         await rescanPhotoAlbum(currentAlbum.id);
       }
       await refreshAlbums();
@@ -496,7 +498,7 @@ export function PhotoGalleryView({ hidden, onPhotoTool }: { hidden?: boolean; on
     } catch {
       setError(t('photoAlbumScanFailed'));
     }
-  }, [currentAlbum, currentAlbumAvailable, currentPhotoAlbumId, isLocalAccess, loadPhotos, refreshAlbums, t]);
+  }, [currentAlbum, currentAlbumAvailable, currentPhotoAlbumId, loadPhotos, refreshAlbums, t]);
 
   const handleUploadPhotos = useCallback(async (files: FileList | File[]) => {
     if (!currentAlbum) {
@@ -824,7 +826,8 @@ export function PhotoGalleryView({ hidden, onPhotoTool }: { hidden?: boolean; on
         canConvert={selectedImageItems.length > 0}
         convertCount={selectedImageItems.length}
         videoCount={selectedVideoItems.length}
-        canReconstructVideo={selectedVideoItems.length === 1}
+        canReconstructVideo={selectedVideoItems.length === 1 && selectedItems.length === 1}
+        onReconstructTogether={() => openMaterialReconstructionDialog({ items: selectedItems })}
         onConvert={handleConvertSelected}
         onReconstructVideo={handleReconstructSelectedVideo}
         onDownload={handleDownloadSelected}

@@ -234,6 +234,7 @@ function App() {
     modelAssetBatchSize,
     preferredModelFormat,
     openVideoReconstructionFileDialog,
+    openMaterialReconstructionDialog,
   } = useAppStore(
     useShallow((state) => ({
       isBooting: state.isBooting,
@@ -270,6 +271,7 @@ function App() {
       modelAssetBatchSize: state.modelAssetBatchSize,
       preferredModelFormat: state.localModelFormat ?? state.serverModelFormat,
       openVideoReconstructionFileDialog: state.openVideoReconstructionFileDialog,
+      openMaterialReconstructionDialog: state.openMaterialReconstructionDialog,
     })),
   );
   const canGenerateModels = isOwnerAccess || Boolean(
@@ -838,15 +840,19 @@ function App() {
     }
 
     if (videoFiles.length > 0) {
-      if (videoFiles.length !== 1 || imageFiles.length > 0 || modelFiles.length > 0 || fileArray.length !== 1) {
-        setAuthPermissionError(t('videoReconSingleVideoOnly'));
+      if (videoFiles.length + imageFiles.length !== fileArray.length) {
+        setAuthPermissionError(t('unsupportedFormat'));
         return;
       }
       if (!canGenerateModels) {
         showGenerationPermissionError();
         return;
       }
-      openVideoReconstructionFileDialog(videoFiles[0]);
+      if (fileArray.length > 1) {
+        openMaterialReconstructionDialog({ files: fileArray });
+      } else {
+        openVideoReconstructionFileDialog(videoFiles[0]);
+      }
       return;
     }
 
@@ -887,6 +893,7 @@ function App() {
     importModelFileArray,
     modelAssetLibraryOpen,
     openVideoReconstructionFileDialog,
+    openMaterialReconstructionDialog,
     showGenerationPermissionError,
     setAuthPermissionError,
     t,

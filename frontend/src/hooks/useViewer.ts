@@ -22,6 +22,7 @@ import {
 } from '@/utils/viewerRevealEffects';
 import {
   composeViewerModelQuaternion,
+  getBoundsCameraView,
   getReconstructionCameraView,
   getViewerModelLoadKey,
   isViewerLoadCurrent,
@@ -39,9 +40,6 @@ import { useXR } from './useXR';
 // Inject focus-ring CSS animation once
 let focusRingStyleInjected = false;
 const missingRadCache = new Set<string>();
-const CAMERA_RESET_CENTER_LATERAL_RATIO = 0.25;
-const CAMERA_RESET_CENTER_MIN_OFFSET = 0.2;
-const CAMERA_RESET_FIT_PADDING = 1.15;
 const DEBUG_UPDATE_INTERVAL_MS = 250;
 
 type ViewerFramingMode =
@@ -139,40 +137,6 @@ function getSplatWorldBoundingBox(splatMesh: SplatMesh): THREE.Box3 | null {
   }
 
   return bbox;
-}
-
-function shouldCenterResetOnBounds(box: THREE.Box3, defaultLookAt: THREE.Vector3): boolean {
-  const center = box.getCenter(new THREE.Vector3());
-  const size = box.getSize(new THREE.Vector3());
-  const maxAxis = Math.max(size.x, size.y, size.z, 0.001);
-  const lateralOffset = Math.hypot(center.x - defaultLookAt.x, center.y - defaultLookAt.y);
-
-  return lateralOffset > Math.max(
-    CAMERA_RESET_CENTER_MIN_OFFSET,
-    maxAxis * CAMERA_RESET_CENTER_LATERAL_RATIO,
-  );
-}
-
-function getBoundsCenteredCameraPosition(
-  camera: THREE.PerspectiveCamera,
-  box: THREE.Box3,
-  target: THREE.Vector3,
-): THREE.Vector3 {
-  const size = box.getSize(new THREE.Vector3());
-  const fov = THREE.MathUtils.degToRad(camera.fov);
-  const halfFovTangent = Math.tan(fov / 2);
-  const aspect = Math.max(camera.aspect || 1, 0.001);
-  const fitHeightDistance = size.y / (2 * halfFovTangent);
-  const fitWidthDistance = size.x / (2 * halfFovTangent * aspect);
-  const fitDepthDistance = size.z + DEFAULT_CAMERA_CONFIG.minDistance;
-  const distance = Math.max(
-    DEFAULT_CAMERA_CONFIG.minDistance,
-    fitHeightDistance,
-    fitWidthDistance,
-    fitDepthDistance,
-  ) * CAMERA_RESET_FIT_PADDING;
-
-  return target.clone().add(new THREE.Vector3(0, 0, distance));
 }
 
 function getControlsLimitConfig(
@@ -477,23 +441,21 @@ export const useViewer = (
 
     if (!isCurrentReset()) return;
 
+    const model = useAppStore.getState().currentModelDescriptor;
     let targetPos = new THREE.Vector3(...DEFAULT_CAMERA_CONFIG.initialPosition);
-    const targetLookAt = new THREE.Vector3(0, 0, 0);
+    const targetLookAt = targetPos.clone();
+    targetLookAt.z -= DEFAULT_CAMERA_CONFIG.orbitTargetOffset || 1.5;
     const targetUp = new THREE.Vector3(...DEFAULT_CAMERA_CONFIG.cameraUp);
     activeCtx.splatMesh?.updateMatrixWorld(true);
     const reconstructionView = activeCtx.splatMesh && !activeCtx.renderer.xr.isPresenting
       ? getReconstructionCameraView(
-        useAppStore.getState().currentModelDescriptor?.viewerCamera,
+        model?.viewerCamera,
         activeCtx.splatMesh.matrixWorld,
         activeCtx.camera.aspect,
       ) : null;
     activeCtx.camera.fov = reconstructionView?.fov ?? DEFAULT_CAMERA_CONFIG.fov;
     activeCtx.camera.updateProjectionMatrix();
 
-    // Dynamic intersection point algorithm: Calculate where the front face of the bounding box starts
-    // and push the focus point inward proportionally (a quadratic curve modeled from sample data)
-    let dynamicOffset = DEFAULT_CAMERA_CONFIG.orbitTargetOffset || 1.5;
-    let splatBounds: THREE.Box3 | null = null;
     activeCtx.lastFramingMode = 'default';
 
     if (
@@ -503,39 +465,23 @@ export const useViewer = (
       activeCtx.lastFramingMode = 'bounds-unavailable';
       if (typeof activeCtx.splatMesh.getBoundingBox === 'function') {
         try {
-          splatBounds = refreshDebugBounds(activeCtx);
-
-          if (splatBounds) {
-            activeCtx.lastFramingMode = 'bounds-default';
-            // Camera is positioned at targetPos.
-            // Since camera initially looks down -Z, the frontest point of the model is max.z.
-            const frontZ = splatBounds.max.z;
-            // DF (Distance to Front): Distance from camera to the frontest visible surface.
-            const distToFront = Math.max(0.1, targetPos.z - frontZ);
-
-            // Best-fit curve from user samples: Offset = DF + 0.08 * DF^2.
-            dynamicOffset = distToFront + 0.08 * Math.pow(distToFront, 2);
+          const bounds = refreshDebugBounds(activeCtx);
+          if (bounds) {
+            const view = getBoundsCameraView(
+              bounds,
+              activeCtx.camera,
+              model,
+              activeCtx.orientationMode,
+              DEFAULT_CAMERA_CONFIG,
+            );
+            targetPos = view.position;
+            targetLookAt.copy(view.target);
+            activeCtx.lastFramingMode = view.mode;
           }
         } catch (error) {
           console.warn('[Viewer] Bounding box unavailable, using default reset offset:', error);
         }
       }
-    }
-
-    // Compute pivot along the viewing direction
-    const forwardDir = new THREE.Vector3(0, 0, -1);
-    targetLookAt.copy(targetPos).add(forwardDir.multiplyScalar(dynamicOffset));
-
-    if (
-      splatBounds
-      && (
-        activeCtx.orientationMode === 'y-front'
-        || shouldCenterResetOnBounds(splatBounds, targetLookAt)
-      )
-    ) {
-      splatBounds.getCenter(targetLookAt);
-      targetPos = getBoundsCenteredCameraPosition(activeCtx.camera, splatBounds, targetLookAt);
-      activeCtx.lastFramingMode = 'bounds-centered';
     }
 
     if (reconstructionView) {

@@ -13,9 +13,11 @@ VIEWER_ORIENTATIONS = frozenset({
 
 SOURCE_MEDIA_TYPE_IMAGE = "image"
 SOURCE_MEDIA_TYPE_VIDEO = "video"
+SOURCE_MEDIA_TYPE_MULTIVIEW = "multiview"
 SOURCE_MEDIA_TYPES = frozenset({
     SOURCE_MEDIA_TYPE_IMAGE,
     SOURCE_MEDIA_TYPE_VIDEO,
+    SOURCE_MEDIA_TYPE_MULTIVIEW,
 })
 
 
@@ -96,7 +98,7 @@ def resolve_viewer_orientation(
     normalized_source = normalize_source_media_type(source_media_type)
     if normalized_source == SOURCE_MEDIA_TYPE_IMAGE:
         return VIEWER_ORIENTATION_DEFAULT
-    if normalized_source == SOURCE_MEDIA_TYPE_VIDEO:
+    if normalized_source in (SOURCE_MEDIA_TYPE_VIDEO, SOURCE_MEDIA_TYPE_MULTIVIEW):
         return VIEWER_ORIENTATION_Y_FRONT
 
     if str(source_type or "").strip().lower() == SOURCE_MEDIA_TYPE_VIDEO:

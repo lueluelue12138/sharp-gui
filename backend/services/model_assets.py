@@ -565,6 +565,7 @@ def cover_from_record(paths, asset_id, record):
 
 def build_generated_asset(paths, asset_id, files, record=None, include_details=False):
     from backend.services.model_editor import get_editor_capability
+    from backend.services.reconstruction_projects import reshoot_kind
 
     record = record or {}
     primary_format = select_primary_format(files)
@@ -622,7 +623,8 @@ def build_generated_asset(paths, asset_id, files, record=None, include_details=F
     if include_details:
         detail_metadata = {
             **derived_metadata,
-            **{key: value for key, value in metadata.items() if key != 'source_video_path'},
+            **{key: value for key, value in metadata.items()
+               if key not in ('source_video_path', 'reconstruction_project_id')},
             "source_media_type": source_media_type,
             "viewer_orientation": viewer_orientation,
         }
@@ -658,6 +660,9 @@ def build_generated_asset(paths, asset_id, files, record=None, include_details=F
         "source_provenance_unverified": metadata.get('recovered_from') == 'gallery-video-stem',
         "source_media_version": metadata.get('source_media_version'),
         "source_parent_asset_id": (metadata.get('editing') or {}).get('source_asset_id'),
+        "reshoot_kind": reshoot_kind(paths, asset_id, metadata),
+        "reconstruction_parent_id": metadata.get("reconstruction_parent_id"),
+        "source_count": metadata.get("source_count"),
         "source_generation_kind": 'edited' if metadata.get('editing') else 'reconstruction',
         "quality": metadata.get('quality'),
         "generation": metadata.get('generation') if isinstance(metadata.get('generation'), dict) else None,

@@ -6,6 +6,8 @@ import datetime
 import math
 import time
 
+from backend.services import reconstruction_progress
+
 
 def finite_number(value, *, positive=False):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -41,6 +43,7 @@ def build_generation_summary(task, *, engine, engine_version=None, engine_commit
     geometry = details.get('geometry') or {}
     source = geometry.get('source') or details.get('source') or {}
     output = details.get('output_stats') or {}
+    progress = reconstruction_progress.public_snapshot(task)
     stages = {key: round(value, 3) for key, value in (details.get('stage_durations') or {}).items()
               if finite_number(value) is not None}
     summary = {
@@ -54,6 +57,7 @@ def build_generation_summary(task, *, engine, engine_version=None, engine_commit
         'completed_at': utc_timestamp(task.get('completed_at')),
         'duration_seconds': duration,
         'stage_durations': stages,
+        'phase_durations': progress['phase_seconds'] if progress else None,
         'quality': task.get('quality'),
         'device': task.get('generation_device'),
         'source_width': source.get('width'),
@@ -63,6 +67,12 @@ def build_generation_summary(task, *, engine, engine_version=None, engine_commit
         'extracted_frames': geometry.get('extracted_frames'),
         'registered_frames': geometry.get('registered_frames'),
         'registration_ratio': geometry.get('registration_ratio'),
+        'source_count': task.get('source_count'),
+        'added_views': geometry.get('added_views'),
+        'added_registered': geometry.get('added_registered'),
+        'previous_registered': geometry.get('previous_registered'),
+        'initialization': geometry.get('initialization'),
+        'camera_count': geometry.get('camera_count'),
         'sfm_points': geometry.get('sfm_points'),
         'training_iterations': profile.get('max_num_iterations'),
         'training_resolution': profile.get('max_resolution'),

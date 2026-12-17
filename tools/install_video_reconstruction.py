@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import urllib.request
+import uuid
 import zipfile
 from pathlib import Path
 
@@ -16,11 +16,14 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.install_brush import install_brush
+from tools.install_brush import download_verified_archive, install_brush, sha256_file
 TOOLS_DIR = ROOT / '.sharp-gui-tools'
 COLMAP_DIR = TOOLS_DIR / 'colmap'
-COLMAP_VERSION = '4.0.4'
-COLMAP_URL = f'https://github.com/colmap/colmap/releases/download/{COLMAP_VERSION}/colmap-x64-windows-cuda.zip'
+COLMAP_VERSION = '4.2.1-runtime.2'
+COLMAP_ARCHIVE = f'colmap-{COLMAP_VERSION}-windows-x64-f5438334-run46248639027-attempt1.zip'
+COLMAP_URL = f'https://github.com/ooolabdev/ooosplat-colmap/releases/download/colmap-{COLMAP_VERSION}/{COLMAP_ARCHIVE}'
+COLMAP_ARCHIVE_SHA256 = '7f9e850fee97808a9298c1a442202ba56e4ac4c51e4a587c1c0e9c4b356e650c'
+COLMAP_LOCK_SHA256 = '0e166fa65831ab0a2cab1a46e5f6ad9bf2ae1bcd6d6d1778b65d7a1bb5c71d0c'
 
 
 def verify_colmap(directory: Path) -> str:
@@ -40,8 +43,25 @@ def extract_colmap(archive_path: Path, destination: Path) -> None:
         archive.extractall(root)
 
 
-def ensure_colmap() -> Path:
-    if (COLMAP_DIR / 'bin' / 'colmap.exe').is_file():
+def verify_locked_colmap(directory: Path) -> str:
+    """先校验由固定摘要保护的上游清单与运行库，再执行 CLI。"""
+    lock = directory / 'SHA256SUMS'
+    if sha256_file(lock) != COLMAP_LOCK_SHA256:
+        raise ValueError('Unexpected COLMAP integrity manifest')
+    for line in lock.read_text(encoding='utf-8').splitlines():
+        digest, name = line.split(maxsplit=1)
+        target = (directory / name).resolve()
+        if not target.is_relative_to(directory.resolve()) or sha256_file(target) != digest:
+            raise ValueError(f'COLMAP integrity check failed for {name}')
+    return verify_colmap(directory)
+
+
+def ensure_colmap(*, upgrade=False, archive=None) -> Path:
+    """更新使用独立临时目录，完整保留之前的本机安装。"""
+    if (COLMAP_DIR / 'SHA256SUMS').is_file() and sha256_file(COLMAP_DIR / 'SHA256SUMS') == COLMAP_LOCK_SHA256:
+        print(f'[OK] {verify_locked_colmap(COLMAP_DIR)}', flush=True)
+        return COLMAP_DIR
+    if not upgrade and (COLMAP_DIR / 'bin' / 'colmap.exe').is_file():
         print(f'[OK] {verify_colmap(COLMAP_DIR)}', flush=True)
         return COLMAP_DIR
     TOOLS_DIR.mkdir(parents=True, exist_ok=True)
@@ -49,22 +69,36 @@ def ensure_colmap() -> Path:
     legacy_native = ROOT / '.video-reconstruction-env' / 'colmap'
     with tempfile.TemporaryDirectory(prefix='colmap-install-', dir=TOOLS_DIR) as temporary:
         staging = Path(temporary) / 'colmap'
-        if (legacy_native / 'bin' / 'colmap.exe').is_file():
+        if not upgrade and (legacy_native / 'bin' / 'colmap.exe').is_file():
             version = verify_colmap(legacy_native)
             shutil.copytree(legacy_native, staging)
             provenance = {'source': 'existing-native-installation', 'version': version}
         else:
-            archive = Path(temporary) / 'colmap.zip'
-            print(f'[INFO] Downloading COLMAP {COLMAP_VERSION}', flush=True)
-            urllib.request.urlretrieve(COLMAP_URL, archive)
+            if archive is None:
+                print(f'[INFO] Downloading COLMAP {COLMAP_VERSION}', flush=True)
+                archive = download_verified_archive(
+                    COLMAP_URL, TOOLS_DIR / '.downloads' / COLMAP_ARCHIVE, COLMAP_ARCHIVE_SHA256,
+                )
+            elif sha256_file(archive) != COLMAP_ARCHIVE_SHA256:
+                raise ValueError('COLMAP archive SHA-256 mismatch')
             staging.mkdir()
             extract_colmap(archive, staging)
-            provenance = {'source': COLMAP_URL, 'version': verify_colmap(staging)}
-        verify_colmap(staging)
+            provenance = {'source': COLMAP_URL, 'version': verify_locked_colmap(staging),
+                          'archiveSha256': COLMAP_ARCHIVE_SHA256, 'runtime': COLMAP_VERSION}
         (staging / 'INSTALLATION.json').write_text(json.dumps(provenance, indent=2) + '\n', encoding='utf-8')
+        backup = None
         if COLMAP_DIR.exists():
-            raise RuntimeError(f'Incomplete installation at {COLMAP_DIR}; inspect it before retrying')
-        staging.rename(COLMAP_DIR)
+            if not upgrade or COLMAP_DIR.resolve().parent != TOOLS_DIR.resolve():
+                raise RuntimeError(f'Unexpected installation at {COLMAP_DIR}; inspect it before retrying')
+            backup = TOOLS_DIR / f'colmap.previous-{uuid.uuid4().hex}'
+            COLMAP_DIR.rename(backup)
+            print(f'[INFO] Previous COLMAP kept in {backup}', flush=True)
+        try:
+            staging.rename(COLMAP_DIR)
+        except BaseException:
+            if backup:
+                backup.rename(COLMAP_DIR)
+            raise
     return COLMAP_DIR
 
 
@@ -73,7 +107,7 @@ def main() -> int:
         print('[INFO] On Linux/macOS install COLMAP and FFmpeg with your package manager, then run tools/install_brush.py.')
         return 0
     try:
-        colmap = ensure_colmap()
+        colmap = ensure_colmap(upgrade=True)
         brush = install_brush()
         print(f'[OK] Video reconstruction ready: COLMAP={colmap}, Brush={brush}', flush=True)
         print('[INFO] FFmpeg and ffprobe are provided by install.bat or the full video portable package.', flush=True)

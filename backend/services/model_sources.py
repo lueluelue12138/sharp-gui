@@ -326,6 +326,8 @@ def source_photo_item(paths, group):
         item['playback_url'] = photo_gallery.build_video_playback_url(media_id, item['name'])
         if photo_gallery.requires_browser_audio_stream(item['name'], item.get('audio_codec')):
             item['audio_stream_url'] = photo_gallery.build_browser_audio_stream_url(media_id, item['name'])
+        if photo_gallery.can_remux_browser_video(item):
+            item['remux_url'] = item['playback_url'] + '?remux=1'
     else:
         item['full_url'] = item['preview_url']
     return item

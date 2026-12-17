@@ -153,7 +153,7 @@ def test_video_reconstruction_config_and_paths_are_normalized(workspace):
     paths = build_path_context(config)
 
     assert video_config == {
-        "default_quality": "high",
+        "default_quality": "extreme",
         "default_engine": "brush",
         "vram_budget": "12gb",
         "keep_intermediate_files": True,
@@ -165,10 +165,10 @@ def test_video_reconstruction_config_and_paths_are_normalized(workspace):
 
     config["video_reconstruction"]["default_quality"] = "custom"
     video_config, changed = normalize_video_reconstruction_config(config)
-    assert video_config["default_quality"] == "high"
-    config["video_reconstruction"]["default_quality"] = "extreme"
-    video_config, changed = normalize_video_reconstruction_config(config)
     assert video_config["default_quality"] == "extreme"
+    config["video_reconstruction"]["default_quality"] = "high"
+    video_config, changed = normalize_video_reconstruction_config(config)
+    assert video_config["default_quality"] == "high"
 
 
 def test_video_process_env_prioritizes_native_tools(tmp_path, monkeypatch):

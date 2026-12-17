@@ -574,10 +574,12 @@ def build_gallery_item(
             "source_name": metadata.get("source_name"),
             "source_video_url": f"/api/gallery/{quote(name_without_ext, safe='')}/source-video",
         })
-    elif source_media_type == "image":
+    elif source_media_type in ("image", "multiview"):
         item.update({
             "source_name": metadata.get("source_name"),
         })
+    if source_media_type == 'multiview':
+        item['source_count'] = metadata.get('source_count')
 
     return item
 
@@ -689,6 +691,8 @@ def delete_gallery_item(paths, item_id):
             os.remove(img_path)
 
     delete_uploaded_source_video(paths, metadata, excluded_model_id=normalized_item_id)
+    from backend.services.reconstruction_projects import delete_project
+    delete_project(paths, normalized_item_id, metadata)
 
     metadata_path = get_model_metadata_path(paths, normalized_item_id)
     if os.path.exists(metadata_path):

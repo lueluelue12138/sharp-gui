@@ -131,7 +131,7 @@ Open **Settings → Updates** to see the current version, choose a channel, chec
 - **Stable (recommended)**: the highest formal `vX.Y.Z` tag in the repository.
 - **Latest**: the newest commit on `main`. It receives hotfixes sooner but is less tested than Stable.
 
-Portable bundles use their bundled Python and Git; clean source installations on `main` are supported too. Code updates preserve workspaces, models, configuration, and large Python/CUDA runtimes. If a target needs a different runtime, the app asks for a new complete bundle. Portable bundles at `v1.3.0` or earlier must first move to a complete bundle containing the new updater.
+Portable bundles use bundled Python and Git; clean source installs on `main` can use it too. Updates preserve workspaces, models, configuration and base Python/CUDA runtimes while preparing exact application dependencies automatically. Supported managed older bundles can migrate using the formal Release's lightweight tool; see [upgrade instructions and verified scope](application-updates.md). Incompatible base environments and bundles without managed Git still require an appropriate new environment or complete bundle.
 
 Use Settings if you do not need the command line. The scripts provide equivalent operations:
 
@@ -195,7 +195,7 @@ The system auto-creates:
 - `model-assets/` - Controlled model asset file area: `imports/` stores imported models, `thumbnails/` stores cached covers
 - `.model-asset-library/` - Model asset index and user-edited metadata (`index.json`)
 - `.photo-gallery-cache/` - Local media gallery cache: `catalog.json`, `albums/`, `thumbnails/`, `video-posters/`, and temporary ZIP packages
-- `.video-reconstruction/` - Video reconstruction runtime data: `jobs/` and `uploads/`
+- `.video-reconstruction/` contains temporary `jobs/`, cached `uploads/` and separate `projects/` for reshoots.
 
 These workspace runtime folders are user data and are ignored by `.gitignore` by default; they should not be committed. After changing the workspace in Settings and letting the app restart, `inputs/`, `outputs/`, `model-assets/`, `.model-asset-library/`, `.photo-gallery-cache/`, and `.video-reconstruction/` all switch to the new workspace. Switching back to an old workspace restores that workspace's model assets, recent-model index, gallery cache, and task-related state.
 
@@ -215,9 +215,9 @@ The preferred model format controls previews and downloads: SPZ is compact, whil
 
 ### Video Reconstruction Manual Environment Setup
 
-The current source route is **ffmpeg/ffprobe → native COLMAP → OOOBrush CLI 1.0.0**. Core bundles do not include video tools. Video tools do not require a separate Python training environment or CUDA Toolkit.
+Source installations use **ffmpeg/ffprobe → COLMAP 4.2.1-runtime.2 → OOOBrush ooo-v1.2.0**. The CLI in this release reports 1.0.0. The installer verifies the release hashes and required flags. Core bundles omit video tools. Training needs no separate Python environment or CUDA Toolkit.
 
-> Existing v2.0.0 video bundles use official Brush 0.3.0 (runtime revision 3). This engine change requires runtime revision 4 and cannot be installed as a code-only update. Until new complete bundles are published, source installations can install the pinned engine with the command below. Existing models require no migration.
+> The video portable bundle requires `portableRuntimeRevision` 8. Older video bundles need updated native binaries. Use the command below for a source installation. Existing models require no migration.
 
 #### 1. Install video tools
 
@@ -227,7 +227,7 @@ After installing the core app, run in the Windows project root:
 .\venv\Scripts\python.exe tools/install_video_reconstruction.py
 ```
 
-The installer places native COLMAP in `.sharp-gui-tools/colmap/` and the hash-verified [OOOBrush ooo-v1.0.0](https://github.com/ooolabdev/OOOBrush/releases/tag/ooo-v1.0.0) in `.sharp-gui-tools/brush/ooo-v1.0.0/`. Engine versions use separate directories with complete provenance and licensing. FFmpeg and ffprobe are supplied by `install.bat` or the complete video bundle.
+The installer places [COLMAP 4.2.1-runtime.2](https://github.com/ooolabdev/ooosplat-colmap/releases/tag/colmap-4.2.1-runtime.2) in `.sharp-gui-tools/colmap/` and the hash-verified [OOOBrush ooo-v1.2.0](https://github.com/ooolabdev/OOOBrush/releases/tag/ooo-v1.2.0) in `.sharp-gui-tools/brush/ooo-v1.2.0/`. Engine versions use separate directories with complete provenance and licensing. FFmpeg and ffprobe are supplied by `install.bat` or the complete video bundle.
 
 On Linux/macOS, install COLMAP and FFmpeg using your package manager, then run `python tools/install_brush.py`. A compatible GPU driver is needed. Use the Brush CLI, rather than merely opening its editor.
 
@@ -244,9 +244,9 @@ curl.exe http://127.0.0.1:5050/api/video-reconstructions/status
 | `required` | ffmpeg / ffprobe decoding |
 | `brush` | Native COLMAP + pinned Brush CLI |
 
-`summary.brush_available` reports complete-route readiness. High quality retains a 1920 long-edge cap / 15,000 iterations; Extreme retains 3840 / 30,000 on a 12 GB budget. Smaller inputs are never enlarged.
+`summary.brush_available` reports video readiness. Multi-view tasks also check the Brush entry in `brush.tools` for `native_camera`. New configurations default to Extreme, with 30,000 iterations at source dimensions. High trains for 15,000 iterations with a 1920-pixel cap. Smaller inputs keep their native size.
 
-Intermediate files live in the workspace's `.video-reconstruction/jobs/`; PLY, SPZ and reports live in `outputs/`. Disabling intermediate retention removes the task folder while retaining models and reports. The legacy video environment is no longer used, but updates still protect old installation directories and existing models.
+Temporary files live in `.video-reconstruction/jobs/`, reshoot snapshots in `.video-reconstruction/projects/`, and PLY, SPZ and reports in `outputs/`. Disabling intermediate retention leaves reshoot snapshots intact. See [photo and video reconstruction](usage.en.md#photo-and-video-reconstruction).
 
 ### Enable HTTPS (Recommended)
 

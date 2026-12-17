@@ -9,26 +9,15 @@ import { useAppStore } from '@/store/useAppStore';
 
 import { cancelTask } from '@/api';
 import { ConfirmDialog } from '@/components/common/ConfirmDialog';
+import { ReconstructionTaskDetails } from '@/components/layout/ReconstructionTaskDetails';
 
-import { isActiveTaskStatus } from '@/utils';
+import { formatTaskDuration, isActiveTaskStatus } from '@/utils';
 import { progressPercent } from '@/utils/portraitProgress';
 
 import type { Task } from '@/types';
 import type { PortraitTask } from '@/types/portrait';
 
 import styles from './TaskQueue.module.css';
-
-// Format an elapsed duration (seconds) as m:ss or h:mm:ss.
-function formatElapsed(seconds: number): string {
-    const total = Math.max(0, Math.floor(seconds));
-    const mins = Math.floor(total / 60);
-    const secs = total % 60;
-    if (mins < 60) {
-        return `${mins}:${String(secs).padStart(2, '0')}`;
-    }
-    const hours = Math.floor(mins / 60);
-    return `${hours}:${String(mins % 60).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-}
 
 // Status icons as inline SVG components
 const ClockIcon = () => (
@@ -156,6 +145,11 @@ export function TaskQueue({ angleTasks, portraitSourceKeys, activeAngleId, onOpe
 }) {
     const { t } = useTranslation();
     const tasks = useAppStore((state) => state.tasks);
+    const [detailId, setDetailId] = useState<string>();
+    const selectedTask = detailId ? tasks.find((task) => task.id === detailId) : undefined;
+    const details = selectedTask ? (
+        <ReconstructionTaskDetails task={selectedTask} onClose={() => setDetailId(undefined)} />
+    ) : null;
     const removeTask = useAppStore((state) => state.removeTask);
     const queueId = useId();
     const [dismissedFailures, setDismissedFailures] = useState(() => new Set(readDismissedFailures()));
@@ -218,7 +212,7 @@ export function TaskQueue({ angleTasks, portraitSourceKeys, activeAngleId, onOpe
     };
 
     if (activeTasks.length === 0 && angleTasks.length === 0) {
-        return null;
+        return details;
     }
 
     const order = { running: 0, queued: 1, completed: 2, failed: 2 };
@@ -281,6 +275,10 @@ export function TaskQueue({ angleTasks, portraitSourceKeys, activeAngleId, onOpe
     }
 
     const getTaskStageText = (task: Task) => {
+        const live = task.details?.reconstruction;
+        if (live && isActiveTaskStatus(task.status)) {
+            return t(live.adjusting ? 'reconTask.adjusting' : `reconTask.phases.${live.phase}`);
+        }
         if (task.status === 'processing' && task.stage) {
             const key = `taskStage.${task.stage}`;
             const translated = t(key);
@@ -347,9 +345,39 @@ export function TaskQueue({ angleTasks, portraitSourceKeys, activeAngleId, onOpe
         const errorText = getTaskErrorText(task);
         const stageText = getTaskStageText(task);
         const elapsedText = task.status === 'processing' && task.started_at
-            ? formatElapsed(nowMs / 1000 - task.started_at)
+            ? formatTaskDuration(task.details?.reconstruction?.elapsed_seconds ?? (nowMs / 1000 - task.started_at))
             : null;
         const label = grouped ? t('photoConvertOne') : task.filename;
+        if (task.kind === 'video_3dgs') {
+            return (
+                <div key={task.id} className={`${styles.queueItem} ${styles.imageGroup}`}>
+                    <div className={styles.groupHeader}>
+                        <button type="button" className={`${styles.angleOpen} ${styles.groupToggle}`}
+                            aria-haspopup="dialog" aria-label={t('reconTask.open', { name: label, stage: stageText })}
+                            onClick={() => setDetailId(task.id)}>
+                            <span className={styles.statusIcon} style={{ color }} aria-hidden="true">{icon}</span>
+                            <span className={styles.itemContent}>
+                                <span className={styles.filename} data-tooltip={label}>{label}</span>
+                                <span className={styles.angleStage}>{stageText}</span>
+                                {showProgress && <span className={styles.progressBar} aria-hidden="true">
+                                    <span className={styles.progressFill} style={{ width: `${task.progress}%` }} />
+                                </span>}
+                                {failed && errorText && <span className={styles.errorText}>{errorText}</span>}
+                            </span>
+                            <span className={styles.angleStatus}>
+                                {elapsedText}{showProgress && <strong>{task.progress}%</strong>}
+                            </span>
+                            <ChevronRight className={styles.angleChevron} size={15} aria-hidden="true" />
+                        </button>
+                        <button type="button" className={styles.angleClose} disabled={closingGroup !== undefined}
+                            onClick={() => { if (failed) dismissFailure(task.id); else void handleCancel(task.id); }}
+                            data-tooltip={actionLabel} aria-label={`${actionLabel} ${label}`}>
+                            {failed ? <X size={15} /> : <Square size={12} />}
+                        </button>
+                    </div>
+                </div>
+            );
+        }
         return (
             <div key={`model:${task.id}`} className={grouped ? `${styles.taskRow} ${styles.modelTaskRow}` : styles.queueItem}>
                 <div className={styles.statusIcon} style={{ color }}>{icon}</div>
@@ -404,6 +432,7 @@ export function TaskQueue({ angleTasks, portraitSourceKeys, activeAngleId, onOpe
                 ))}
                 {videos.map((task) => renderModelRow(task, false))}
             </div>
+            {details}
             {groupCancellation && createPortal(<ConfirmDialog isOpen
                 title={t('portrait.taskQueue.cancelGroupTitle')}
                 message={t(groupCancelError ? 'portrait.taskQueue.cancelGroupError'

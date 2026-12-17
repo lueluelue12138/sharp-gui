@@ -48,7 +48,7 @@ const FolderIcon = () => (
 );
 
 const DEFAULT_VIDEO_CONFIG: VideoReconstructionConfig = {
-    default_quality: 'high',
+    default_quality: 'extreme',
     default_engine: 'brush',
     vram_budget: '12gb',
     keep_intermediate_files: false,

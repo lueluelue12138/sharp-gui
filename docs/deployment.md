@@ -131,7 +131,7 @@ run.bat           # Windows
 - **Stable（推荐）**：仓库中版本号最高的正式 `vX.Y.Z` 标签。
 - **Latest**：`main` 分支的最新提交，可更早获得 hotfix，但测试程度低于 Stable。
 
-便携包会使用包内 Python 和 Git；干净且位于 `main` 的源码安装也可使用。代码更新会保留 workspace、模型、配置和 Python/CUDA 等大型运行环境；如目标版本需要更换运行环境，应用会提示下载新的完整便携包。`v1.3.0` 及更早便携包需要先升级到包含新更新系统的完整包。
+便携包会使用包内 Python 和 Git；干净且位于 `main` 的源码安装也可使用。应用更新保留 workspace、模型、配置和 Python/CUDA 基础环境，锁定的小依赖会自动准备。支持的受管旧包可通过正式 Release 中的轻量工具过渡，见[升级步骤与验证范围](application-updates.md)。真正不兼容的基础环境需要对应的新环境或完整包；`v1.3.0` 及更早没有受管 Git 的便携包仍需换包。
 
 不熟悉命令行时直接使用 Settings 即可；脚本提供等价操作：
 
@@ -193,7 +193,7 @@ update.bat --channel stable
 - `model-assets/` - 模型资产受控文件区：`imports/` 保存导入模型，`thumbnails/` 保存封面缓存
 - `.model-asset-library/` - 模型资产索引与用户编辑信息（`index.json`）
 - `.photo-gallery-cache/` - 本地媒体图库缓存：`catalog.json`、`albums/`、`thumbnails/`、`video-posters/` 和临时打包 ZIP
-- `.video-reconstruction/` - 视频重建运行时数据：`jobs/` 和 `uploads/`
+- `.video-reconstruction/` 保存任务目录 `jobs/`、上传缓存 `uploads/` 和独立的补拍数据 `projects/`
 
 这些工作区运行时目录属于用户数据，默认已在 `.gitignore` 中排除，不应提交到仓库。切换 Settings 中的工作目录并自动重启后，`inputs/`、`outputs/`、`model-assets/`、`.model-asset-library/`、`.photo-gallery-cache/` 和 `.video-reconstruction/` 都会切到新工作目录；切回旧工作目录即可找回对应的模型资产、近期模型索引、相册缓存和任务相关状态。
 
@@ -213,9 +213,9 @@ Settings 中的「视频重建」区域保存默认质量、实际显存预算�
 
 ### 视频重建环境手动搭建指南
 
-当前源码路线为 **ffmpeg/ffprobe → 原生 COLMAP → OOOBrush CLI 1.0.0**。核心包不包含视频工具。视频工具不需要独立 Python 训练环境或 CUDA Toolkit。
+当前源码路线使用 **ffmpeg/ffprobe → COLMAP 4.2.1-runtime.2 → OOOBrush ooo-v1.2.0**。该发布包内的 CLI 自报 1.0.0，安装器同时校验发布哈希和必要参数。核心包不含重建工具，训练无需单独安装 Python 环境或 CUDA Toolkit。
 
-> v2.0.0 已生成的完整视频包仍使用官方 Brush 0.3.0（runtime revision 3）。本次引擎升级要求 runtime revision 4，不能通过只更新代码获得；新的完整包发布前，源码安装可按下面命令安装固定的新引擎。已有模型无需迁移。
+> 视频便携包需要 `portableRuntimeRevision` 8。旧视频包仅更新代码无法补全原生运行库。源码安装可按下面命令升级。已有模型无需迁移。
 
 #### 1. 安装视频工具
 
@@ -225,7 +225,7 @@ Settings 中的「视频重建」区域保存默认质量、实际显存预算�
 .\venv\Scripts\python.exe tools/install_video_reconstruction.py
 ```
 
-安装器把原生 COLMAP 放在 `.sharp-gui-tools/colmap/`，把经哈希验证的 [OOOBrush ooo-v1.0.0](https://github.com/ooolabdev/OOOBrush/releases/tag/ooo-v1.0.0) 放在 `.sharp-gui-tools/brush/ooo-v1.0.0/`。新旧引擎使用独立目录，保留完整来源及许可。FFmpeg 与 ffprobe 由 `install.bat` 安装或完整视频包提供。
+安装器把[COLMAP 4.2.1-runtime.2](https://github.com/ooolabdev/ooosplat-colmap/releases/tag/colmap-4.2.1-runtime.2) 放在 `.sharp-gui-tools/colmap/`，把经哈希验证的 [OOOBrush ooo-v1.2.0](https://github.com/ooolabdev/OOOBrush/releases/tag/ooo-v1.2.0) 放在 `.sharp-gui-tools/brush/ooo-v1.2.0/`。新旧引擎使用独立目录，保留完整来源及许可。FFmpeg 与 ffprobe 由 `install.bat` 安装或完整视频包提供。
 
 Linux/macOS 用户通过系统包管理器安装 COLMAP、FFmpeg，再运行 `python tools/install_brush.py`。需要兼容 GPU 驱动；请使用 Brush CLI，而非仅打开 Brush 编辑器。
 
@@ -242,9 +242,9 @@ curl.exe http://127.0.0.1:5050/api/video-reconstructions/status
 | `required` | ffmpeg / ffprobe 视频解码 |
 | `brush` | 原生 COLMAP + 固定版本 Brush CLI |
 
-`summary.brush_available` 为完整路线可运行状态。高质量档保持 1920 长边 / 15,000 次迭代，极致档为 3840 长边 / 30,000 次迭代（12 GB 预算）；输入尺寸较小不会放大。
+`summary.brush_available` 表示视频路线可运行。多视角任务还会检查 `brush.tools` 里 Brush 的 `native_camera` 能力。新配置默认极致档，原始尺寸训练 30,000 次。高质量档限制 1920 像素，训练 15,000 次。小图不会放大。
 
-重建运行文件位于当前 workspace 的 `.video-reconstruction/jobs/`，最终 PLY、SPZ 和报告位于 `outputs/`。关闭保留中间文件后会清理任务目录，模型及报告保留。旧视频虚拟环境不再用于重建，更新仍保护旧安装目录与已有模型。
+当前工作区的 `.video-reconstruction/jobs/` 保存中间文件，`.video-reconstruction/projects/` 保存用于补拍的独立快照，`outputs/` 保存 PLY、SPZ 与报告。关闭保留中间文件不会删除补拍快照。操作见[多图与视频重建](usage.md#多图与视频重建)。
 
 ### 启用 HTTPS (推荐)
 

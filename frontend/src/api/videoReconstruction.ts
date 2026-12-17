@@ -1,5 +1,6 @@
 import { apiGet, apiPost, apiPostFormDataWithProgress } from '@/api/client';
 import type {
+  MaterialReconstructionRequest,
   VideoReconstructionConfig,
   VideoReconstructionCustomOptions,
   VideoReconstructionRequest,
@@ -66,6 +67,18 @@ export async function createVideoReconstructionFromFile(
 ): Promise<VideoReconstructionResponse> {
   const formData = new FormData();
   formData.append('file', file);
+  appendOptions(formData, options);
+  return apiPostFormDataWithProgress<VideoReconstructionResponse>(
+    '/api/video-reconstructions/upload',
+    formData,
+    {
+      timeout: 300000,
+      onUploadProgress: uploadOptions?.onUploadProgress,
+    },
+  );
+}
+
+function appendOptions(formData: FormData, options?: Omit<VideoReconstructionRequest, 'video_id'>) {
   if (options?.mode) {
     formData.append('mode', options.mode);
   }
@@ -84,13 +97,25 @@ export async function createVideoReconstructionFromFile(
   if (typeof options?.keep_intermediate_files === 'boolean') {
     formData.append('keep_intermediate_files', String(options.keep_intermediate_files));
   }
+  if (typeof options?.retain_project === 'boolean') {
+    formData.append('retain_project', String(options.retain_project));
+  }
+}
 
+export function createMaterialReconstruction(
+  request: MaterialReconstructionRequest,
+  onUploadProgress?: (progress: UploadProgress) => void,
+): Promise<VideoReconstructionResponse> {
+  const formData = new FormData();
+  appendOptions(formData, request);
+  request.files.forEach((file) => formData.append('files', file));
+  formData.append('media_ids', JSON.stringify(request.media_ids));
+  formData.append('image_order', request.image_order);
+  formData.append('camera_relation', request.camera_relation);
+  if (request.parent_model_id) formData.append('parent_model_id', request.parent_model_id);
   return apiPostFormDataWithProgress<VideoReconstructionResponse>(
-    '/api/video-reconstructions/upload',
+    '/api/video-reconstructions/materials',
     formData,
-    {
-      timeout: 300000,
-      onUploadProgress: uploadOptions?.onUploadProgress,
-    },
+    { timeout: 1800000, onUploadProgress },
   );
 }

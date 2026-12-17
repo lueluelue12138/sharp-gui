@@ -171,7 +171,7 @@ The system MUST provide localized text for all video gallery labels, empty state
 #### Scenario: 用户选择多个视频
 - **WHEN** 用户在本地媒体图库选择多个受支持视频
 - **THEN** UI SHALL 能表达当前选择包含可重建视频
-- **AND** 若首版只支持单视频创建任务，UI SHALL 限制一次只提交一个视频或给出明确提示
+- **AND** UI SHALL 让用户在多视角弹窗确认参与联合重建的照片和视频
 - **AND** 系统 MUST NOT 静默忽略未处理的视频
 
 #### Scenario: 用户打开视频预览

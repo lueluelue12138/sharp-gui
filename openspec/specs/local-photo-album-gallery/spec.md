@@ -13,7 +13,7 @@ The system SHALL allow a local user to configure one or more photo directory roo
 - **AND** the album SHALL appear in the photo album list without requiring application restart
 
 #### Scenario: Non-local client attempts to modify photo roots
-- **WHEN** a non-local client attempts to add, remove, or rescan a photo album root
+- **WHEN** a non-local client attempts to add or remove a photo album root
 - **THEN** the system MUST reject the request
 - **AND** the system MUST NOT modify the saved photo gallery configuration
 
@@ -335,7 +335,7 @@ The system SHALL maintain media indexes that allow album listing, paging, filter
 The system SHALL distinguish explicit or background album scanning from ordinary album browsing, so users can browse cached data without paying scan cost on every request.
 
 #### Scenario: User explicitly rescans an album
-- **WHEN** an owner user requests a rescan for a configured album
+- **WHEN** a client with gallery access requests a rescan for a configured album
 - **THEN** the system SHALL scan that album directory and update its cached media index and album summary
 - **AND** the updated summary SHALL be reflected in subsequent album list and album page responses
 

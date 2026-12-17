@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 from shutil import which
 
-from backend.services import brush_engine
+from backend.services import brush_engine, reconstruction_progress
 
 
 MIN_REGISTERED_IMAGES = 8
@@ -238,6 +238,10 @@ def build_undistort_command(data_dir, model_dir, output_dir, profile):
 
 def run_video_geometry(task_manager, task_id, task, job_dir, data_dir, profile, run_command, env):
     """配准不足时补密一次；质量不足时在长训练前停止。"""
+    if profile.get('native_camera'):
+        from backend.services.multiview_geometry import run_geometry
+
+        return run_geometry(task_manager, task_id, task, job_dir, data_dir, profile, run_command, env)
     metadata = probe_video(task['source_video_path'], env)
     options = colmap_option_names(env)
     attempts = []
@@ -265,6 +269,24 @@ def run_video_geometry(task_manager, task_id, task, job_dir, data_dir, profile, 
         failed = False
         nonlocal_matching = None
         for command, stage, progress in command_stages:
+            if stage == 'video_extract_frames':
+                reconstruction_progress.report(
+                    task_manager, task_id, 'views', attempt=attempt + 1, prepared_views=0,
+                    planned_views=plan['target_frames'], new_views=plan['target_frames'],
+                    source_width=metadata['width'], source_height=metadata['height'],
+                    duration_seconds=metadata['duration_seconds'], sampling_fps=plan['sampling_fps'],
+                )
+                command[1:1] = ['-nostats', '-progress', 'pipe:1']
+            elif command[1] == 'feature_extractor':
+                extracted = len(list(images.glob('frame_*.jpg')))
+                reconstruction_progress.report(task_manager, task_id, 'features', feature_views=0,
+                                               prepared_views=extracted, new_views=extracted)
+                progress = 23
+            elif command[1] == 'mapper':
+                reconstruction_progress.report(task_manager, task_id, 'map')
+                progress = 42
+            else:
+                reconstruction_progress.report(task_manager, task_id, 'match')
             if len(command) > 1 and command[1] == 'matches_importer':
                 nonlocal_matching = write_nonlocal_match_pairs(attempt_dir)
                 if not nonlocal_matching['candidate_pairs']:
@@ -311,7 +333,9 @@ def run_video_geometry(task_manager, task_id, task, job_dir, data_dir, profile, 
     summary = {**chosen, 'attempts': attempts, 'source': metadata, 'retried': len(attempts) > 1}
     if not chosen['usable']:
         return 'quality_failed', None, None, summary
-    # Brush 不读取 COLMAP 畸变系数。必须同时去畸变图片和内参，不能直接忽略 k。
+    # 旧版训练器不读取 COLMAP 畸变系数，统一校正图片和内参。
+    reconstruction_progress.report(task_manager, task_id, 'dataset',
+                                   registered_views=chosen['registered_frames'], sfm_points=chosen['sfm_points'])
     undistorted_dir = chosen_dir / 'undistorted'
     command = build_undistort_command(chosen_dir, chosen_model['model_dir'], undistorted_dir, profile)
     code, lines, cancelled = run_command(

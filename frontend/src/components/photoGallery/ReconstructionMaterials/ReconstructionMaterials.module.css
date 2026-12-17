@@ -1,0 +1,186 @@
+.root {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 9px;
+  padding: 0;
+  border: none;
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
+.root button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: var(--accent-blue);
+  font: inherit;
+  background: transparent;
+  cursor: pointer;
+  border: 0;
+  padding: 0;
+}
+
+.root button:disabled {
+  cursor: default;
+  opacity: 0.7;
+}
+
+.root button:focus-visible,
+.root select:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 2px;
+}
+
+.line,
+.parent {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.parent {
+  padding: 10px 12px;
+  background: color-mix(in srgb, var(--accent-blue) 9%, transparent);
+  border-radius: var(--radius-lg);
+}
+
+.parent img {
+  width: 52px;
+  height: 52px;
+  object-fit: cover;
+  border-radius: var(--radius-md);
+}
+
+.parent > div,
+.drop > span {
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+
+.parent > div {
+  flex: 1;
+}
+
+.parent strong,
+.list span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.root .drop {
+  padding: 16px;
+  gap: 12px;
+  border: 1px dashed color-mix(in srgb, var(--accent-blue) 50%, transparent);
+  border-radius: var(--radius-lg);
+  background: color-mix(in srgb, var(--accent-blue) 5%, transparent);
+  transition: background var(--transition-normal);
+}
+
+.root .drop:hover,
+.root .drag {
+  background: color-mix(in srgb, var(--accent-blue) 12%, transparent);
+}
+
+.root p,
+.parent span,
+.drop small {
+  font-size: 12px;
+  line-height: 1.5;
+  margin: 0;
+  color: var(--text-secondary);
+}
+
+.root .warning {
+  color: var(--accent-orange, #b45b08);
+}
+
+.strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 3px;
+  color: var(--text-secondary);
+}
+
+.strip button {
+  position: relative;
+  flex: 0 0 52px;
+  height: 52px;
+  overflow: hidden;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--text-secondary) 9%, transparent);
+}
+
+.strip img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.strip button > svg:last-child {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  padding: 2px;
+  box-sizing: content-box;
+  border-radius: 50%;
+  color: white;
+  background: rgb(0 0 0 / 45%);
+}
+
+.list {
+  color: var(--text-secondary);
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.list > div {
+  overflow-y: auto;
+  max-height: 150px;
+  margin-top: 5px;
+}
+
+.list button {
+  display: flex;
+  width: 100%;
+  padding: 5px 0;
+  text-align: left;
+  justify-content: space-between;
+}
+
+.options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+  gap: 9px;
+}
+
+.options label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.root select {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  padding: 9px;
+  margin-top: 5px;
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--text-secondary) 7%, transparent);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-md);
+  font: inherit;
+}
+
+.root option {
+  color: CanvasText;
+  background: Canvas;
+}

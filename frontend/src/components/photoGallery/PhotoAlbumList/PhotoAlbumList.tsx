@@ -191,7 +191,11 @@ export function PhotoAlbumList({ onOpenAlbum }: { onOpenAlbum?: () => void }) {
       setMessage(null);
       const result = await rescanPhotoAlbum(album.id);
       await refreshAlbums();
-      if (!result.success) setMessage(t(getPhotoAlbumErrorKey(result.album?.code)));
+      if (!result.success) {
+        setMessage(t(getPhotoAlbumErrorKey(result.album?.code)));
+      } else if (useAppStore.getState().currentPhotoAlbumId === album.id) {
+        useAppStore.setState({ photoQueryKey: null });
+      }
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : t('photoAlbumScanFailed');
       setMessage(errorMessage);
@@ -289,7 +293,7 @@ export function PhotoAlbumList({ onOpenAlbum }: { onOpenAlbum?: () => void }) {
                   {isActive ? <CheckIcon className={styles.activeIcon} width={15} height={15} /> : null}
                 </button>
 
-                {isLocalAccess && !album.system ? (
+                {!album.system ? (
                   <span className={styles.actions}>
                     <button
                       className={styles.iconBtn}
@@ -301,16 +305,18 @@ export function PhotoAlbumList({ onOpenAlbum }: { onOpenAlbum?: () => void }) {
                     >
                       <ResetIcon width={13} height={13} />
                     </button>
-                    <button
-                      className={[styles.iconBtn, styles.deleteBtn].join(' ')}
-                      onClick={(event) => handleDeleteAlbum(event, album)}
-                      data-tooltip={t('photoRemoveAlbum')}
-                      aria-label={t('photoRemoveAlbum')}
-                      type="button"
-                      disabled={isBusy}
-                    >
-                      <DeleteIcon width={13} height={13} />
-                    </button>
+                    {isLocalAccess ? (
+                      <button
+                        className={[styles.iconBtn, styles.deleteBtn].join(' ')}
+                        onClick={(event) => handleDeleteAlbum(event, album)}
+                        data-tooltip={t('photoRemoveAlbum')}
+                        aria-label={t('photoRemoveAlbum')}
+                        type="button"
+                        disabled={isBusy}
+                      >
+                        <DeleteIcon width={13} height={13} />
+                      </button>
+                    ) : null}
                   </span>
                 ) : null}
               </div>

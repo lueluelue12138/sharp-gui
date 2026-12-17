@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import mmap
 import os
 import re
 import shutil
@@ -12,12 +13,15 @@ import time
 from pathlib import Path, PurePosixPath
 
 
-BRUSH_VERSION = '1.0.0'
-BRUSH_COMMIT = '866a7d65b4d6a591ba0d52a88f8b20ea3465c1e5'
-BRUSH_RELEASE_TAG = 'ooo-v1.0.0'
+BRUSH_VERSION = '1.2.0'
+# 1.2.0 官方发行包的 BUILDINFO 和 --version 仍然报告 crate 版本 1.0.0。
+BRUSH_CLI_VERSION = '1.0.0'
+BRUSH_COMMIT = '9a811038d3727917220a8d26f251f13364fc7ba8'
+BRUSH_RELEASE_TAG = f'ooo-v{BRUSH_VERSION}'
 BRUSH_INSTALL_RELATIVE_PATH = Path('.sharp-gui-tools') / 'brush' / BRUSH_RELEASE_TAG
-BRUSH_RECIPE_VERSION = 'ooobrush-video-v1'
+BRUSH_RECIPE_VERSION = 'ooobrush-multiview-v2'
 BRUSH_EXPORT_NAME = 'final.ply'
+FORWARD_REFIT_STEPS = 800
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _ANSI_ESCAPE = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 _REFINE_PROGRESS = re.compile(r'\bRefine iter\s+(\d+),\s*([\d,]+)\s+splats\b', re.IGNORECASE)
@@ -90,6 +94,10 @@ def build_brush_train_command(executable, dataset_dir, output_dir, profile):
         '--refine-every', str(refine_every), '--sh-degree', '3',
         '--min-scale-factor', '0.1',
     ]
+    if profile.get('native_camera'):
+        command += ['--geometry-supervision', 'off']
+        if profile.get('cache_mib'):
+            command += ['--max-scene-batch-cache-size', f"{_positive_integer(profile['cache_mib'], 'cache_mib')}MiB"]
     max_splats = _profile_value(profile, ('brush_max_splats', 'max_splats'), None)
     if max_splats is not None:
         command.extend(['--max-splats', str(_positive_integer(max_splats, 'max_splats'))])
@@ -123,6 +131,27 @@ def build_brush_train_command(executable, dataset_dir, output_dir, profile):
         '--export-name', BRUSH_EXPORT_NAME, str(Path(dataset_dir).resolve()),
     ])
     return command
+
+
+def build_forward_refit_command(executable, dataset_dir, output_dir, profile, point_count):
+    """从已做近镜修正的原尺寸模型短程回拟，关闭增密、均值扰动及重复的导出滤波。"""
+    steps = str(FORWARD_REFIT_STEPS)
+    command = [
+        str(executable), '--total-train-iters', steps,
+        '--max-resolution', str(_positive_integer(profile['max_resolution'], 'max_resolution')),
+        '--sh-degree', '3', '--min-scale-factor', '0', '--geometry-supervision', 'off',
+        '--refine-every', str(FORWARD_REFIT_STEPS + 1), '--growth-stop-iter', '1',
+        '--max-splats', str(_positive_integer(point_count, 'point_count')),
+        '--mean-noise-weight', '0', '--lr-mean', '2e-7', '--lr-mean-end', '1e-7',
+        '--lr-scale', '0.001', '--lr-rotation', '0.0006', '--lr-opac', '0.003',
+        '--lr-coeffs-dc', '0.0015', '--lr-coeffs-sh-scale', '5', '--ssim-weight', '0.22',
+    ]
+    if profile.get('cache_mib'):
+        command += ['--max-scene-batch-cache-size', f"{_positive_integer(profile['cache_mib'], 'cache_mib')}MiB"]
+    return command + [
+        '--export-every', steps, '--export-path', str(Path(output_dir).resolve()),
+        '--export-name', BRUSH_EXPORT_NAME, str(Path(dataset_dir).resolve()),
+    ]
 
 
 def build_brush_environment(base_env=None, force_discrete_gpu=True):
@@ -169,15 +198,17 @@ def _read_exact(stream, size):
     return payload
 
 
-def _read_binary_image_names(path):
+def _read_binary_images(path, observation_counts=None):
     names = []
+    camera_ids = []
     with path.open('rb') as stream:
         image_count = struct.unpack('<Q', _read_exact(stream, 8))[0]
         # 每条图像记录至少含 64 字节位姿、一个名称终止字节和 8 字节观测数。
         if image_count > max(0, (path.stat().st_size - 8) // 73):
             raise ValueError('Invalid COLMAP image count')
         for _ in range(image_count):
-            _read_exact(stream, 64)
+            image_id, camera_id = struct.unpack('<i56xi', _read_exact(stream, 64))
+            camera_ids.append(camera_id)
             name = bytearray()
             while True:
                 byte = _read_exact(stream, 1)
@@ -188,13 +219,36 @@ def _read_binary_image_names(path):
                     raise ValueError('COLMAP image name is too long')
             names.append(name.decode('utf-8'))
             observations = struct.unpack('<Q', _read_exact(stream, 8))[0]
+            if observation_counts is not None:
+                observation_counts[image_id] = observations
             offset = observations * 24
             if stream.tell() + offset > path.stat().st_size:
                 raise ValueError('Truncated COLMAP image observations')
             stream.seek(offset, 1)
         if stream.read(1):
             raise ValueError('Unexpected COLMAP image data')
-    return names
+    return names, camera_ids
+
+
+def read_cameras(model_dir):
+    """读取普通镜头的焦距和尺寸。不同相机组不可共用第一台相机的参数。"""
+    sizes = {0: 3, 1: 4, 2: 4, 3: 5, 4: 8, 6: 12}
+    cameras = {}
+    with (Path(model_dir) / 'cameras.bin').open('rb') as stream:
+        for _ in range(struct.unpack('<Q', _read_exact(stream, 8))[0]):
+            camera_id, model, width, height = struct.unpack('<iiQQ', _read_exact(stream, 24))
+            size = sizes.get(model)
+            if not size or camera_id in cameras:
+                raise ValueError('Unsupported or duplicate COLMAP camera')
+            params = struct.unpack(f'<{size}d', _read_exact(stream, size * 8))
+            fy = params[0 if model in (0, 2, 3) else 1]
+            if min(width, height, fy, params[0]) <= 0 or not all(map(math.isfinite, params)):
+                raise ValueError('Invalid COLMAP camera')
+            cameras[camera_id] = {'width': width, 'height': height, 'model': model,
+                                  'fy': fy, 'params': params}
+        if stream.read(1):
+            raise ValueError('Unexpected COLMAP camera data')
+    return cameras
 
 
 def _read_text_image_names(path):
@@ -226,6 +280,80 @@ def _point_count(path):
         return sum(1 for line in stream if line.strip() and not line.lstrip().startswith('#'))
 
 
+def _valid_tracks(model_dir, points):
+    """同一个三维点在一张图中只计一次，跳过未注册相机和越界观测。"""
+    counts = {}
+    _read_binary_images(model_dir / 'images.bin', counts)
+    valid = tracked = 0
+    entry = struct.Struct('<II')
+    with (model_dir / 'points3D.bin').open('rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        offset = 8
+        for _ in range(points):
+            if offset + 51 > len(data):
+                raise ValueError('Truncated point record')
+            size = struct.unpack_from('<Q', data, offset + 43)[0]
+            offset += 51
+            end = offset + 8 * size
+            if size > 1_000_000 or end > len(data):
+                raise ValueError('Invalid point track')
+            views = {key for key, index in entry.iter_unpack(data[offset:end]) if index < counts.get(key, 0)}
+            if views:
+                tracked += 1
+                valid += len(views)
+            offset = end
+        if offset != len(data) or not tracked:
+            raise ValueError('Invalid sparse point tracks')
+    return valid, tracked
+
+
+def plan_training_budget(dataset, profile, quality, *, initial_count=0, alpha_pixels=None):
+    """按已注册训练像素和三角化轨迹估计点数，保留原始分辨率和初始化点。
+
+    普通视角预算参照 OOOSplat 0.9.1 docs/FINE_SPLAT_BUDGET.md 的静态公式。
+    COLMAP 每个二进制点为 51 字节固定记录，另有每次观测 8 字节的变长轨迹。
+    """
+    cameras = read_cameras(dataset['model_dir'])
+    points = int(dataset['sfm_points'])
+    observations, tracked = _valid_tracks(Path(dataset['model_dir']), points)
+    mean_track = observations / tracked
+    limit = profile['max_resolution']
+    pixels, packed_bytes, actual = 0, 0, 0
+    for name, camera_id in zip(dataset['image_names'], dataset['camera_ids']):
+        camera = cameras[camera_id]
+        width, height = camera['width'], camera['height']
+        scale = min(1, limit / max(width, height))
+        w, h = max(1, round(width * scale)), max(1, round(height * scale))
+        actual = max(actual, w, h)
+        packed_bytes += 4 * w * h
+        pixels += (alpha_pixels or {}).get(name, w * h)
+    if pixels < 1:
+        raise ValueError('No usable training pixels')
+    coefficient = {'preview': 0.2, 'high': 0.3, 'extreme': 0.4}.get(quality, 0.4)
+    requested = round(coefficient * math.sqrt(2_462_476 * 0.063362106 * pixels / mean_track))
+    cap = {'8gb': 4_000_000, '12gb': 6_000_000, '16gb': 8_000_000, '24gb': 12_000_000}.get(
+        profile.get('vram_budget'), 1_000_000,
+    )
+    if profile.get('gpu_memory_mib'):
+        cap = min(cap, profile['gpu_memory_mib'] * 500_000 // 1024)
+    initial = initial_count or points
+    if initial > cap:
+        raise MemoryError('Initial model exceeds the GPU point budget')
+    profile.update(
+        brush_max_splats=max(initial, min(cap, requested)),
+        initial_splats=initial, effective_pixels=pixels, mean_track_length=round(mean_track, 4),
+        valid_observations=observations, tracked_points=tracked,
+        requested_splats=requested, hardware_splat_limit=cap, training_long_edge=actual,
+    )
+    # Brush 缓存的是主存中的打包像素。留出操作系统和并发解码所需空间。
+    try:
+        import psutil
+        available_mib = psutil.virtual_memory().available // (1024 ** 2)
+        cache_mib = min(16384, available_mib * 3 // 5, max(512, available_mib - 5120))
+        profile['cache_mib'] = max(128, min(cache_mib, packed_bytes // (1024 ** 2) + 16))
+    except (ImportError, OSError, AttributeError):
+        pass
+
+
 def _within(path, root):
     try:
         path.resolve().relative_to(root.resolve())
@@ -254,8 +382,10 @@ def inspect_colmap_models(data_dir):
             if not all(_within(path, root) for path in files):
                 raise ValueError('COLMAP model escapes the dataset directory')
             try:
-                names = (_read_binary_image_names(files[1]) if extension == 'bin'
-                         else _read_text_image_names(files[1]))
+                if extension == 'bin':
+                    names, camera_ids = _read_binary_images(files[1])
+                else:
+                    names, camera_ids = _read_text_image_names(files[1]), []
                 if len(set(names)) != len(names):
                     raise ValueError('COLMAP model contains duplicate image names')
                 points = _point_count(files[2])
@@ -265,14 +395,14 @@ def inspect_colmap_models(data_dir):
             models.append({
                 'model_dir': str(directory), 'source_model_dir': str(directory),
                 'registered_images': len(names), 'sfm_points': points,
-                'image_names': names, 'model_format': extension,
+                'image_names': names, 'camera_ids': camera_ids, 'model_format': extension,
             })
             break
     if not models:
         detail = '; '.join(errors[:3])
         raise ValueError('No complete COLMAP model was found' + (f': {detail}' if detail else ''))
     best = max(models, key=lambda model: (model['registered_images'], model['sfm_points']))
-    return {**best, 'models': [{key: value for key, value in model.items() if key != 'image_names'}
+    return {**best, 'models': [{key: value for key, value in model.items() if key not in ('image_names', 'camera_ids')}
                              for model in models]}
 
 
@@ -474,7 +604,7 @@ def _normalize_text_model(source_dir, destination_dir, alignment):
             output.write(' '.join(fields) + '\n')
 
 
-def prepare_brush_dataset(data_dir, dataset_dir, normalize_up=True):
+def prepare_brush_dataset(data_dir, dataset_dir, normalize_up=True, *, fixed_alignment=None):
     """将注册最多的 COLMAP 模型及对应原尺寸图片放到独立训练目录。"""
     source = Path(data_dir).resolve()
     destination = Path(dataset_dir).resolve()
@@ -515,8 +645,18 @@ def prepare_brush_dataset(data_dir, dataset_dir, normalize_up=True):
             shutil.copy2(model_source / filename, sparse / filename)
         up_alignment = {'aligned': False, 'method': 'none', 'reason': 'disabled'}
         if normalize_up:
-            poses = _read_colmap_poses(model_source, model['model_format'])
-            alignment, up_alignment = _up_alignment_rotation(poses)
+            if fixed_alignment is not None:
+                # 补拍复用原模型的世界坐标，不能让新相机改变已有高斯的旋转。
+                import numpy as np
+
+                alignment = np.asarray(fixed_alignment, dtype=np.float64)
+                if (alignment.shape != (3, 3) or not np.allclose(alignment.T @ alignment, np.eye(3))
+                        or not np.isclose(np.linalg.det(alignment), 1)):
+                    raise ValueError('Invalid parent model alignment')
+                up_alignment = {'aligned': True, 'method': 'parent', 'rotation_matrix': alignment.tolist()}
+            else:
+                poses = _read_colmap_poses(model_source, model['model_format'])
+                alignment, up_alignment = _up_alignment_rotation(poses)
             if up_alignment['aligned']:
                 normalize = _normalize_binary_model if model['model_format'] == 'bin' else _normalize_text_model
                 normalize(model_source, sparse, alignment)
@@ -573,32 +713,29 @@ def build_brush_viewer_camera(dataset_dir):
     directory = Path(model['model_dir'])
     if model['model_format'] != 'bin':
         return None
-    with (directory / 'cameras.bin').open('rb') as stream:
-        if struct.unpack('<Q', _read_exact(stream, 8))[0] != 1:
-            return None
-        _, camera_model, width, height = struct.unpack('<iiQQ', _read_exact(stream, 24))
-        if camera_model == 0:
-            focal, _, _ = struct.unpack('<3d', _read_exact(stream, 24))
-        elif camera_model == 1:
-            _, focal, _, _ = struct.unpack('<4d', _read_exact(stream, 32))
-        else:
-            return None
-    if min(width, height, focal) <= 0 or not math.isfinite(focal):
+    if not model['image_names']:
         return None
     poses = _read_colmap_poses(directory, 'bin')
     first = min(range(len(model['image_names'])), key=lambda index: model['image_names'][index])
+    camera = read_cameras(directory).get(model['camera_ids'][first])
+    if not camera:
+        return None
+    width, height, focal = camera['width'], camera['height'], camera['fy']
     rotation, translation = poses[first]
     origin = -rotation.T @ translation
     direction = rotation.T[:, 2]
     depths = []
-    with (directory / 'points3D.bin').open('rb') as stream:
-        count = struct.unpack('<Q', _read_exact(stream, 8))[0]
+    with (directory / 'points3D.bin').open('rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        count = struct.unpack_from('<Q', data)[0]
+        offset = 8
+        dx, dy, dz = direction
+        shift = float(origin @ direction)
         for _ in range(count):
-            fields = struct.unpack('<Q3d3BdQ', _read_exact(stream, 51))
-            depth = float(np.dot(np.asarray(fields[1:4]) - origin, direction))
+            x, y, z, track = struct.unpack_from('<8x3d11xQ', data, offset)
+            depth = x * dx + y * dy + z * dz - shift
             if math.isfinite(depth) and depth > 1e-6:
                 depths.append(depth)
-            stream.seek(fields[-1] * 8, os.SEEK_CUR)
+            offset += 51 + track * 8
     if not depths:
         return None
     up = np.asarray([0.0, 0.0, 1.0])
@@ -608,6 +745,61 @@ def build_brush_viewer_camera(dataset_dir):
             'target': (origin + direction * float(np.median(depths))).tolist(),
             'up': up.tolist(), 'fov_y_degrees': math.degrees(2 * math.atan(height / (2 * focal))),
             'aspect': width / height}
+
+
+def stabilize_orbit_opacity(source, destination, poses, viewer_camera):
+    """在环拍副本中压低超大高斯的透明度参数，保留原始文件、顶点和球谐系数。"""
+    import numpy as np
+    from plyfile import PlyData
+
+    from backend.services.reconstruction_opacity import write_opacity_copy
+
+    if len(poses) < 12 or not viewer_camera:
+        return {'applied': False, 'reason': 'insufficient_poses'}
+    centers = np.stack([-rotation.T @ translation for rotation, translation in poses])
+    center = np.median(centers, axis=0)
+    radius = float(np.median(np.linalg.norm(centers - center, axis=1)))
+    depth = float(np.linalg.norm(np.subtract(viewer_camera['target'], viewer_camera['position'])))
+    # 纯旋转、短基线或沿街向前拍摄时，相机分布不能代表场景尺度。
+    inward = np.einsum('ij,ij->i', center - centers, [rotation[2] for rotation, _ in poses])
+    if not (math.isfinite(radius) and 0 < depth <= 3 * radius and np.mean(inward > 0) >= 0.7):
+        return {'applied': False, 'reason': 'uncertain_extent'}
+    limit = max(radius, depth * 0.5)
+    vertices = PlyData.read(str(source), mmap='r')['vertex'].data
+    if len(vertices) < 100_000:
+        return {'applied': False, 'reason': 'small_model'}
+    # PLY 的三个主轴是对数标准差。只选择超过整个拍摄半径的异常值。
+    scale = np.maximum(vertices['scale_0'], vertices['scale_1'])
+    np.maximum(scale, vertices['scale_2'], out=scale)
+    oversized = scale > math.log(limit)
+    oversized &= vertices['opacity'] > -20.0
+    indices = np.flatnonzero(oversized)
+    report = {'applied': False, 'scale_limit': limit, 'candidates': len(indices)}
+    if not len(indices):
+        return {**report, 'reason': 'no_outliers'}
+    # 候选过多时优先保留远景，先处理超过拍摄直径的极端点。
+    budget = len(vertices) // 500
+    if len(indices) > budget:
+        extreme = scale[indices] > math.log(2 * limit)
+        if np.count_nonzero(extreme) > budget:
+            return {**report, 'reason': 'too_many_candidates'}
+        remaining = indices[~extreme]
+        indices = indices[extreme]
+        report['scale_limit'] = 2 * limit
+        # 某些点小于直径，但投影到镜头附近会遮住大半画面。要求最大轴一个标准差
+        # 的包围球触及拍摄球，且峰值 alpha 超过 8/255，与近裁面诊断阈值一致。
+        remaining = remaining[vertices['opacity'][remaining] > math.log(8 / 247)]
+        if len(remaining) and len(indices) < budget:
+            xyz = np.column_stack([vertices[axis][remaining] for axis in ('x', 'y', 'z')])
+            distance = np.linalg.norm(xyz - center, axis=1)
+            near = remaining[distance < radius + np.exp(scale[remaining])]
+            if 0 < len(near) <= budget - len(indices):
+                indices = np.concatenate((indices, near))
+                report.update(near_adjusted=len(near), near_scale_limit=limit)
+        if not len(indices):
+            return {**report, 'reason': 'too_many_candidates'}
+    write_opacity_copy(source, destination, vertices, indices, -20.)
+    return {**report, 'applied': True, 'adjusted': len(indices)}
 
 
 def find_brush_output(output_dir):

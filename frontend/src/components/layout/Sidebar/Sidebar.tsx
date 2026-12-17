@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react';
 
+import { ScanLine } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useShallow } from 'zustand/react/shallow';
 
@@ -34,6 +35,7 @@ interface SidebarProps {
 export function Sidebar({ canGenerateModels, onGenerationBlocked, onUpload, onOpenGallery, angleTasks, portraitSourceKeys, activeAngleId, onOpenAngle, onCloseAngle, onCloseAngleGroup, children }: SidebarProps) {
   const { t, i18n } = useTranslation();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const openMaterials = useAppStore((state) => state.openMaterialReconstructionDialog);
   const [isDragOver, setIsDragOver] = useState(false);
 
   const {
@@ -165,6 +167,17 @@ export function Sidebar({ canGenerateModels, onGenerationBlocked, onUpload, onOp
           >
             {activeView === 'models' ? t('modelAssetGenerateImport') : t('generateNew')}
           </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              icon={<ScanLine size={17} />}
+              className={styles.uploadBtn}
+              aria-disabled={!canGenerateModels}
+              data-tooltip={t(canGenerateModels ? 'reconstruction.launchHint' : 'ownerOnlyAction')}
+              onClick={() => canGenerateModels ? openMaterials() : onGenerationBlocked()}
+            >
+              {t('reconstruction.launch')}
+            </Button>
 
           <input
             ref={fileInputRef}

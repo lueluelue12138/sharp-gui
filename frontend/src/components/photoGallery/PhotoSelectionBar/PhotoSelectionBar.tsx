@@ -1,4 +1,5 @@
 import { useTranslation } from 'react-i18next';
+import { ScanLine } from 'lucide-react';
 
 import { DownloadIcon, SparklesIcon } from '@/components/common/Icons';
 import { SelectionActionBar } from '@/components/common/SelectionActionBar';
@@ -14,6 +15,7 @@ interface PhotoSelectionBarProps {
   isDownloading: boolean;
   onConvert: () => void;
   onReconstructVideo: () => void;
+  onReconstructTogether: () => void;
   onDownload: () => void;
   onClear: () => void;
 }
@@ -28,6 +30,7 @@ export function PhotoSelectionBar({
   isDownloading,
   onConvert,
   onReconstructVideo,
+  onReconstructTogether,
   onDownload,
   onClear,
 }: PhotoSelectionBarProps) {
@@ -51,7 +54,18 @@ export function PhotoSelectionBar({
     },
   ];
 
-  if (videoCount > 0) {
+  if (selectedCount > 1) {
+    actions.unshift({
+      id: 'reconstruct-together',
+      icon: <ScanLine size={16} />,
+      label: t('reconstruction.together'),
+      ariaLabel: t('reconstruction.together'),
+      tooltip: t('reconstruction.launchHint'),
+      disabled: isConverting,
+      variant: 'primary',
+      onClick: onReconstructTogether,
+    });
+  } else if (videoCount > 0) {
     actions.push({
       id: 'reconstruct-video',
       icon: <SparklesIcon width={16} height={16} />,

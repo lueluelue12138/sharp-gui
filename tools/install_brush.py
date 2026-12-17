@@ -24,33 +24,36 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from backend.services.brush_engine import BRUSH_COMMIT, BRUSH_INSTALL_RELATIVE_PATH, BRUSH_RELEASE_TAG, BRUSH_VERSION
+from backend.services.brush_engine import (
+    BRUSH_CLI_VERSION, BRUSH_COMMIT, BRUSH_INSTALL_RELATIVE_PATH, BRUSH_RELEASE_TAG, BRUSH_VERSION,
+)
 
 
 RELEASES = {
     ('windows', 'x86_64'): {
         'archive': 'OOOBrush-x86_64-pc-windows-msvc.zip',
-        'archive_sha256': '2d02edd7bfe1f7a4b665b34b73c4dfb80a5464c543195c0380980754103b5301',
+        'archive_sha256': '7ef66f2109c0f2df4e1411dd6c2bd4ef85a68805a0ed2fc42301cf9b2f841a8a',
         'binary': 'brush-cli.exe',
-        'binary_sha256': 'f65bba1c7fcbdbb13e9299897ecb885f90f30555bee9452a526e372eacf338df',
+        'binary_sha256': 'e82018b4c4075117b7222ad48e7ff837bb386ae9966b785e1cc7b88dfcf62ab4',
     },
     ('linux', 'x86_64'): {
         'archive': 'OOOBrush-x86_64-unknown-linux-gnu.tar.gz',
-        'archive_sha256': 'eea89703d98b2fcc090309746ef4ef54271ef402c2b67e644ed7ac1390dcfb4e',
+        'archive_sha256': 'dffb7b411b340033855364017a73ed9aa682304e80041c3e3436d1cdccac59fc',
         'binary': 'brush-cli',
-        'binary_sha256': 'ca819f94716c04add531e69e5f6812a2d1e9a8cefbc2803da000d905d4fccb0a',
+        'binary_sha256': 'cb66cd2875cc5e4f45ce05b8a935f730011389297d9a7184c2b0d40c957151ee',
     },
     ('darwin', 'arm64'): {
         'archive': 'OOOBrush-aarch64-apple-darwin.tar.gz',
-        'archive_sha256': '5a47aabf185b9ca5697d760d30f9fbb9e6da7b199137bcc8c8fcf488f84c0869',
+        'archive_sha256': '831d54303363c9cbb6fbb0a3918cc04496fed25cd6c3a047f393b00fe473f440',
         'binary': 'brush-cli',
-        'binary_sha256': 'da613b4ed1c551f41e448d8ab0dc9caf0f80bfd9f6943542e1b02c93d19ca74a',
+        'binary_sha256': 'f1bfdb43260268f7e8a1ea28f8e9edb3aac6498c03399ee9d8c1ffecb06db020',
     },
 }
 REQUIRED_CLI_FLAGS = (
     '--total-train-iters', '--max-resolution', '--refine-every', '--max-splats',
     '--growth-grad-threshold', '--growth-select-fraction', '--growth-stop-iter',
     '--sh-degree', '--min-scale-factor', '--export-path', '--export-name', '--export-every',
+    '--geometry-supervision', '--max-scene-batch-cache-size',
 )
 BRUSH_LICENSE_TEXT = """
                                  Apache License
@@ -359,7 +362,7 @@ def verify_brush_cli(executable):
         text=True, encoding='utf-8', errors='replace', timeout=20, **options,
     )
     version_text = (version.stdout + version.stderr).strip()
-    if version_text.split()[-1:] != [BRUSH_VERSION]:
+    if version_text.split()[-1:] != [BRUSH_CLI_VERSION]:
         raise RuntimeError(f'Unexpected Brush version: {version_text}')
     help_result = subprocess.run(
         [str(executable), '--help'], check=True, capture_output=True,
@@ -470,7 +473,7 @@ def install_brush(destination=None, archive=None, force=False, verify_cli=True):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='Install verified official Brush v0.3.0')
+    parser = argparse.ArgumentParser(description=f'Install verified official OOOBrush {BRUSH_VERSION}')
     parser.add_argument('--destination', type=Path, help='Dedicated dependency directory')
     parser.add_argument('--archive', type=Path, help='Use an already downloaded official archive after SHA-256 verification')
     parser.add_argument('--force', action='store_true', help='Replace a different or incomplete installation')

@@ -70,6 +70,7 @@ Do not grant owner permissions from `X-Forwarded-For`, `Forwarded`, `X-Real-IP`,
 | POST | `/api/photo-conversions` | 将单张/多张照片加入现有 3D 生成队列 | Owner / Conditional |
 | POST | `/api/video-reconstructions` | 从本地相册视频创建视频 3DGS 重建任务 | Owner / Conditional |
 | POST | `/api/video-reconstructions/upload` | 从拖入/上传的视频文件创建视频 3DGS 重建任务 | Owner / Conditional |
+| POST | `/api/video-reconstructions/materials` | 用相册 ID、文件及可选原模型 ID 创建多视图或补拍任务 | Owner / Conditional |
 | GET | `/api/video-reconstructions/status` | 读取视频重建默认配置与依赖诊断状态，支持 `?refresh=1` 触发后台重扫 | Unlocked |
 | GET | `/api/gallery/<item_id>/source-video` | 预览视频重建模型对应的原视频（来自 sidecar 元数据解析） | Unlocked |
 | GET | `/api/model-assets` | 游标式获取模型资产列表，支持来源/格式/标签筛选、排序和计数 | Unlocked |
@@ -140,7 +141,7 @@ pending → running → processing → completed
 - **工作区互斥**：服务进程在 `TaskManager.start_workers()` 中取得 `{workspace}/.sharp-gui.lock` 的操作系统级独占锁；只有成功持锁后才能执行图片任务协调和视频残留清理
 - **切换预检**：Settings 保存不同的 `workspace_folder` 前必须短暂取得并释放目标工作区锁；占用时返回 `409 workspace_in_use`，不得修改配置或触发重启
 
-视频重建任务的阶段应保持用户可读，不要求前端阅读完整日志即可知道状态：`video_prepare`、`video_extract_frames`、`video_estimate_geometry`、`video_train_splats`、`video_export_splats`、`video_cleanup_splats`、`video_convert_spz`、`completed` / `failed` / `cancelled`。
+视频重建任务通过 `/api/tasks` 的 `details.reconstruction` 提供分阶段的实时快照，代码位于 `reconstruction_progress.py`。阶段覆盖准备、原项目校验、抽帧、特征、检索、匹配、配准、训练数据、训练、导出、项目快照、SPZ 与完成。只传固定字段和已确认的计数，终态冻结耗时。预估只包括训练。
 
 ### 线程安全
 
@@ -195,7 +196,7 @@ video_reconstruction_uploads_folder = os.path.join(video_reconstruction_folder, 
 - 输出目录同时保留 `.ply` 原始模型和自动生成的 `.spz` 紧凑模型
 - 视频重建结果额外写入 `outputs/<model-id>.meta.json`，记录来源视频、模式、质量、实际引擎、受控源视频引用，以及资源参数、抽帧/注册统计、配准率和阶段耗时；中间目录清理后仍保留该摘要，JSON 响应不得暴露 `source_video_path`
 - 活动配置由 `runtime.get_config_file()` 定位，默认位于系统用户目录，不随安装或 workspace 切换；包内 `BASE_DIR/config.json` 仅作首次导入来源。显式 `SHARP_CONFIG_FILE` 完全隔离，`SHARP_CONFIG_HOME` 覆盖用户配置目录。证书、私钥、日志和依赖目录仍为安装级状态，不得通过 `/files/*` 暴露
-- `.sharp-gui-update/` 是项目根安装状态，只能保存原子更新阶段、最近检查的目标、操作锁与有界诊断；`.sharp-gui-tools/` 保存 MinGit 与固定 Brush CLI。两者都不随 workspace 切换，不得通过 `/files/*` 暴露，也不得被代码 checkout/失败恢复清理；Brush 由 `tools/install_brush.py` 安装至 `.sharp-gui-tools/brush/ooo-v1.0.0/`，保留二进制来源、哈希及完整许可资料
+- `.sharp-gui-update/` 是项目根安装状态，只能保存原子更新阶段、最近检查的目标、操作锁与有界诊断；`.sharp-gui-tools/` 保存 MinGit 与固定 Brush CLI。两者都不随 workspace 切换，不得通过 `/files/*` 暴露，也不得被代码 checkout/失败恢复清理；Brush 由 `tools/install_brush.py` 安装至 `.sharp-gui-tools/brush/ooo-v1.2.0/`，保留二进制来源、哈希及完整许可资料
 - 本地媒体图库 API 只接受 photo/media/video id，不接受任意绝对路径；后端必须从索引反查原始文件并再次校验 root
 - 模型资产 API 只接受 asset id 与受支持扩展名，不接受前端传入的服务器绝对路径；导入、封面和下载路径必须从资产索引或受控目录反查并再次校验 root
 - 模型资产的受控根需要两级校验：先确认 `imports/`、`thumbnails/`、`outputs/` 等根的真实路径仍位于真实 workspace 内，再确认目标真实路径位于对应受控根内；根目录本身是 symlink、junction 或其它 reparse point 且指向 workspace 外时也必须安全失败
@@ -240,7 +241,7 @@ video_reconstruction_uploads_folder = os.path.join(video_reconstruction_folder, 
     "lan_bind_enabled": true
   },
   "video_reconstruction": {
-    "default_quality": "high",
+    "default_quality": "extreme",
     "default_engine": "brush",
     "vram_budget": "12gb",
     "keep_intermediate_files": false
@@ -265,7 +266,7 @@ video_reconstruction_uploads_folder = os.path.join(video_reconstruction_folder, 
 
 `access_control` 控制可选局域网门禁；缺省或 `enabled=false` 时读取资源保持旧的局域网开放行为，但 owner-only 端点仍必须限制真实 localhost。`lan_bind_enabled`（缺省 `true`）决定服务监听 `0.0.0.0`（局域网共享）还是 `127.0.0.1`（仅本机），修改后需重启生效。
 
-`video_reconstruction` 控制视频重建默认值；缺省时由 `normalize_video_reconstruction_config()` 补齐为 `brush` / `high` / `12gb`。目标环境是 Windows + NVIDIA RTX 5070 Ti Laptop GPU 12GB；合成数据用于验证链路，真实视频画质由用户试跑确认，不要把未验证平台写成已支持。
+`video_reconstruction` 的默认设置是 `brush` / `extreme` / `12gb`。目标环境为 Windows + NVIDIA RTX 5070 Ti Laptop GPU 12GB。合成烟测确认链路，画质和速度用相同素材实测。
 
 ## 视频 3DGS 重建服务
 
@@ -273,16 +274,21 @@ video_reconstruction_uploads_folder = os.path.join(video_reconstruction_folder, 
 
 - `POST /api/video-reconstructions` 只接受本地相册 video id；后端必须通过相册索引反查路径并校验真实路径仍在相册 root 内。
 - `POST /api/video-reconstructions/upload` 只接受单个受支持视频文件，并保存到 `.video-reconstruction/uploads/` 这类受控工作区缓存。
+- `POST /api/video-reconstructions/materials` 通过 `reconstruction_materials.py` 校验 multipart 文件、相册 ID 和父模型 ID，在工作区内暂存并按 SHA-256 去重。`reconstruction_views.py` 分组相机，`reconstruction_matching.py` 选择图像对，`multiview_geometry.py` 执行 COLMAP。`reconstruction_projects.py` 管理每个模型独有的 `.video-reconstruction/projects/`，补拍须校验来源、原 PLY 和项目文件。原模型只读，另存结果。静态服务不得公开项目、上传缓存或元数据文件。
 - 默认输出名使用源视频文件名 stem；只在冲突时追加唯一后缀，不自动追加质量、帧数或 cleanup 标记。
 - 依赖检测使用进程级缓存：`app_factory.create_app()` 调用后台 warmup；`/api/video-reconstructions/status?refresh=1` 可触发后台重扫；普通任务创建读取缓存，检测中时返回 `video_reconstruction_dependencies_checking`，不得同步阻塞页面。
 - 健康检查只包含 `required` 和 `brush` 两组；缺少 Brush 返回 `video_reconstruction_brush_unavailable`。`auto` 仅兼容为 Brush 别名，显式旧引擎请求返回非法参数，保存的旧配置统一迁移到 Brush。
 - `custom_options` 包含 `frame_count`、`max_num_iterations`、`matching_method` 和 `max_resolution`（640～3840 长边上限，不放大小图）；不再提供旧引擎的下采样或图像缓存参数。
-- Brush 在训练前检查 COLMAP 配准：至少 8 个注册帧、50% 配准率和非空稀疏点云；不完整时最多补密/扩大匹配一次，不达标以 `video_reconstruction_geometry_insufficient` 失败，50%～80% 保留警告。
+- 视频任务至少配准 8 帧，含照片的任务至少配准 2 个视角。要求总配准率至少 50% 且稀疏点云非空。已有模型补拍还需保留所有原注册相机和位姿，至少一个新增视角必须接入。最多补密或扩大匹配一次，不达标以 `video_reconstruction_geometry_insufficient` 失败。总配准率或新增配准率低于 80% 时保留警告。
 - 子进程命令必须使用列表参数，不拼接 shell 字符串；日志默认只输出关键阶段、命令名、return code 和失败摘要，完整外部工具输出只在 `SHARP_LOG_LEVEL=DEBUG` 或 verbose 模式下显示。
 - OOM、缺依赖、非法选项、输出缺失、SPZ 失败、取消等错误应转换为稳定错误码，前端用 i18n 展示，不把原始堆栈作为主 UI 文案。
 - `auto` / `environment` 模式不删点；只有显式 `object` 才尝试主体裁剪，并在任务目录保留原始 PLY。若清理会删除过多几何，必须回退原始导出并记录原因。
+- 原生极致自动模式仅在保留补拍数据且候选不超过 0.2% 时可在副本中修正可见度。环拍按拍摄半径筛选超大高斯，超过上限时改用直径，仍超过上限则跳过。原始 PLY 留在私有补拍目录，无法留存时回退。环境模式不处理。
+- 非环拍时只对单段同内参视频检查近镜遮挡，需要可靠的同向移动视差，无强近景。修正副本只改不透明度。候选足够时允许以此副本初始化同分辨率短程训练，关闭增密。重新验证点数和球谐阶数，失败保留修正副本，取消不发布。多图与补拍不得触发此分支。
+- 单组同内参、充分匹配的 24 至 100 张独立照片可先试全局求解，只接受完整注册、稀疏点充足且焦距合理的结果，否则回退增量求解。补拍不得触发全局重排。
 - PLY → SPZ 必须保留源模型支持的球谐阶数，不能统一压成 SH0；转换失败保留可用 PLY 并报告警告。
-- 视频便携包包含固定 Brush CLI、安装凭据和许可树，与 MinGit 并存；核心包不包含 Brush。新增原生依赖使 `portableRuntimeRevision` 从 1 升为 2，实际发布前必须构建并验证新的完整包；源码修复与本机安装不能作为完整包发布证据。
+- 极致重建的 SPZ 保留每个高阶球谐系数的 8 位值，单图和普通档沿用分桶量化。两种载荷均按 v3 的系数优先 RGB 顺序写入并通过 Spark 解码测试。
+- 视频便携包 `portableRuntimeRevision` 8 包含 OOOBrush `ooo-v1.2.0`、COLMAP `4.2.1-runtime.2`、安装凭据和许可树。旧视频包需更新原生运行库。源码测试和本机安装不能代替完整包发布验证。
 - 成功后调用现有模型图库逻辑生成视频封面缩略图、写 sidecar 元数据并刷新模型列表；源视频预览通过 `/api/gallery/<item_id>/source-video` 解析 sidecar，不能直接把绝对路径传给前端。
 
 ---

@@ -4,10 +4,11 @@ import { CircleHelp } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useShallow } from 'zustand/react/shallow';
 
-import { useAppStore } from '@/store';
+import { selectCanGenerateModels, useAppStore } from '@/store';
 
 import {
   ApiError,
+  createMaterialReconstruction,
   createVideoReconstruction,
   createVideoReconstructionFromFile,
   fetchVideoReconstructionStatus,
@@ -15,8 +16,14 @@ import {
 import { Button } from '@/components/common/Button';
 import { ChevronDownIcon, SparklesIcon } from '@/components/common/Icons';
 import { Modal } from '@/components/common/Modal';
+import { ReconstructionMaterials } from '@/components/photoGallery/ReconstructionMaterials';
+import { addMaterialFiles, materialSummary } from '@/utils/reconstructionMaterials';
 
 import type {
+  PhotoItem,
+  ReconstructionCameraRelation,
+  ReconstructionImageOrder,
+  ReconstructionSelection,
   VideoReconstructionCustomOptions,
   VideoReconstructionEngine,
   VideoReconstructionMatchingMethod,
@@ -49,10 +56,12 @@ function deriveOutputName(filename: string): string {
 
 export function VideoReconstructionDialog() {
   const { t } = useTranslation();
+  const canGenerate = useAppStore(selectCanGenerateModels);
   const {
     isOpen,
     target,
     fileTarget,
+    selection,
     dependencies,
     config,
     submitting,
@@ -66,6 +75,7 @@ export function VideoReconstructionDialog() {
       isOpen: state.videoReconstructionDialogOpen,
       target: state.videoReconstructionTarget,
       fileTarget: state.videoReconstructionFileTarget,
+      selection: state.reconstructionSelection,
       dependencies: state.videoReconstructionDependencies,
       config: state.videoReconstructionConfig,
       submitting: state.videoReconstructionSubmitting,
@@ -77,7 +87,14 @@ export function VideoReconstructionDialog() {
     })),
   );
   const [mode, setMode] = useState<VideoReconstructionMode>('auto');
-  const [quality, setQuality] = useState<VideoReconstructionQuality>('high');
+  const [quality, setQuality] = useState<VideoReconstructionQuality>('extreme');
+  const [items, setItems] = useState<PhotoItem[]>([]);
+  const [files, setFiles] = useState<File[]>([]);
+  const [parent, setParent] = useState<ReconstructionSelection['parent']>();
+  const [order, setOrder] = useState<ReconstructionImageOrder>('auto');
+  const [relation, setRelation] = useState<ReconstructionCameraRelation>('auto');
+  const [retainProject, setRetainProject] = useState(true);
+  const summary = materialSummary(items, files, Boolean(parent));
   const engine: VideoReconstructionEngine = 'brush';
   const [customOptions, setCustomOptions] = useState<Required<VideoReconstructionCustomOptions>>(DEFAULT_CUSTOM_OPTIONS);
   const [outputName, setOutputName] = useState('');
@@ -88,13 +105,23 @@ export function VideoReconstructionDialog() {
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
 
   useEffect(() => {
-    const targetName = target?.name ?? fileTarget?.name;
-    if (!isOpen || !targetName) {
+    if (!isOpen) {
+      setFiles([]);
+      setItems([]);
+      setParent(undefined);
       return;
     }
-
+    const targetName = selection?.parent ? `${selection.parent.name}-${t('reconstruction.suffix')}`
+      : target?.name ?? fileTarget?.name ?? selection?.items?.[0]?.name ?? selection?.files?.[0]?.name
+        ?? t('reconstruction.defaultName');
+    setItems(selection?.items ?? []);
+    setFiles(addMaterialFiles([], selection?.files ?? []).files);
+    setParent(selection?.parent);
+    setOrder('auto');
+    setRelation('auto');
+    setRetainProject(true);
     setMode('auto');
-    setQuality(config.default_quality);
+    setQuality(selection ? 'extreme' : config.default_quality);
     setCustomOptions({
       ...DEFAULT_CUSTOM_OPTIONS,
       max_num_iterations: 15000,
@@ -104,7 +131,7 @@ export function VideoReconstructionDialog() {
     setAdvancedOpen(false);
     setMessage(null);
     setUploadProgress(null);
-  }, [config.default_engine, config.default_quality, config.keep_intermediate_files, fileTarget, isOpen, target]);
+  }, [config.default_quality, config.keep_intermediate_files, fileTarget, isOpen, selection, t, target]);
 
   useEffect(() => {
     if (!isOpen) {
@@ -172,9 +199,11 @@ export function VideoReconstructionDialog() {
     return null;
   }, [customOptions, quality, t]);
 
-  const engineAvailable = Boolean(dependencies?.summary.brush_available);
+  const supportsNative = dependencies?.brush.tools.some((tool) => tool.name === 'brush' && tool.native_camera);
+  const engineAvailable = Boolean(dependencies?.summary.brush_available && (!selection || supportsNative));
   const dependenciesChecking = Boolean(dependencies?.summary.checking) || statusLoading;
-  const canSubmit = (target?.media_type === 'video' || Boolean(fileTarget))
+  const canSubmit = (selection ? summary.ready : target?.media_type === 'video' || Boolean(fileTarget))
+    && canGenerate
     && !submitting
     && !dependenciesChecking
     && engineAvailable
@@ -183,6 +212,7 @@ export function VideoReconstructionDialog() {
     && outputName.trim().length <= MAX_OUTPUT_NAME_LENGTH;
 
   const dependencyMessage = useMemo(() => {
+    if (!canGenerate) return t('ownerOnlyAction');
     if (dependencies?.summary.checking) {
       return t('videoReconCheckingDependencies');
     }
@@ -200,16 +230,16 @@ export function VideoReconstructionDialog() {
       return t('videoReconBrushMissing');
     }
     return t('videoReconDependenciesReady', { engine: t(`videoReconEngine.${engine}`) });
-  }, [dependencies, engine, engineAvailable, statusLoading, t]);
+  }, [canGenerate, dependencies, engine, engineAvailable, statusLoading, t]);
 
   const handleSubmit = async () => {
-    if (!canSubmit || (!target && !fileTarget)) {
+    if (!canSubmit) {
       return;
     }
 
     setSubmitting(true);
     setMessage(null);
-    setUploadProgress(fileTarget ? 0 : null);
+    setUploadProgress(fileTarget || files.length ? 0 : null);
     try {
       const requestOptions = {
         mode,
@@ -223,8 +253,18 @@ export function VideoReconstructionDialog() {
         engine,
         output_name: outputName.trim(),
         keep_intermediate_files: keepIntermediateFiles,
+        retain_project: retainProject,
       };
-      const response = fileTarget
+      const response = selection
+        ? await createMaterialReconstruction({
+            ...requestOptions,
+            files,
+            media_ids: items.map((item) => item.id),
+            parent_model_id: parent?.id,
+            image_order: summary.photos > 450 && order === 'exhaustive' ? 'auto' : order,
+            camera_relation: relation,
+          }, ({ percent }) => setUploadProgress(percent))
+        : fileTarget
         ? await createVideoReconstructionFromFile(fileTarget, requestOptions, {
             onUploadProgress: ({ percent }) => setUploadProgress(percent),
           })
@@ -269,10 +309,37 @@ export function VideoReconstructionDialog() {
     <Modal
       isOpen={isOpen}
       onClose={submitting ? () => undefined : closeDialog}
-      title={t('videoReconDialogTitle')}
+      title={t(selection ? parent ? 'reconstruction.reshoot' : 'reconstruction.title' : 'videoReconDialogTitle')}
       size="lg"
+      portal
     >
       <div className={styles.root}>
+        {selection ? (
+          <ReconstructionMaterials
+            items={items}
+            files={files}
+            parent={parent}
+            imageOrder={order}
+            cameraRelation={relation}
+            disabled={submitting}
+            onItems={setItems}
+            onFiles={(incoming) => {
+              if (!summary.total && incoming.length && outputName === t('reconstruction.defaultName')) {
+                setOutputName(deriveOutputName(incoming[0].name));
+              }
+              setFiles(incoming);
+              if (order === 'exhaustive' && materialSummary(items, incoming, Boolean(parent)).photos > 450) setOrder('auto');
+            }}
+            onParent={(next) => {
+              setParent(next);
+              setRelation('auto');
+              setOutputName(next ? `${next.name.slice(0, 100)}-${t('reconstruction.suffix')}`
+                : deriveOutputName(items[0]?.name ?? files[0]?.name ?? t('reconstruction.defaultName')));
+            }}
+            onOrder={setOrder}
+            onRelation={setRelation}
+          />
+        ) : (
         <div className={styles.summary}>
           <SparklesIcon width={18} height={18} />
           <div>
@@ -280,8 +347,9 @@ export function VideoReconstructionDialog() {
             <span>{dependencyMessage}</span>
           </div>
         </div>
+        )}
 
-        <fieldset className={styles.fieldset} disabled={submitting}>
+        {!selection && <fieldset className={styles.fieldset} disabled={submitting}>
           <label className={styles.label}>{t('videoReconModeLabel')}</label>
           <div className={styles.segmented}>
             {MODE_OPTIONS.map((option) => (
@@ -297,11 +365,11 @@ export function VideoReconstructionDialog() {
             ))}
           </div>
           <p className={styles.parameterHint}>{t(`videoReconModeHint.${mode}`)}</p>
-        </fieldset>
+        </fieldset>}
 
         <fieldset className={styles.fieldset} disabled={submitting}>
           <label className={styles.label}>{t('videoReconQualityLabel')}</label>
-          <div className={styles.segmented}>
+          <div className={`${styles.segmented} ${styles.qualityOptions}`}>
             {QUALITY_OPTIONS.map((option) => (
               <button
                 key={option}
@@ -311,7 +379,7 @@ export function VideoReconstructionDialog() {
               >
                 <span>{t(`videoReconQuality.${option}`)}</span>
                 <small>
-                  {config.default_quality === option
+                  {(selection ? 'extreme' : config.default_quality) === option
                     ? `${t('videoReconRecommended')} / ${t(`videoReconQualityMetaByEngine.${engine}.${option}`)}`
                     : t(`videoReconQualityMetaByEngine.${engine}.${option}`)}
                 </small>
@@ -329,7 +397,7 @@ export function VideoReconstructionDialog() {
             </div>
 
             <div className={styles.customGrid}>
-              <label className={styles.numberField}>
+              {(!selection || summary.videos > 0) && <label className={styles.numberField}>
                 <span>{t('videoReconCustomFrameCount')}</span>
                 <input
                   className={styles.numberInput}
@@ -342,7 +410,7 @@ export function VideoReconstructionDialog() {
                   onChange={(event) => updateCustomNumber('frame_count', event.target.value)}
                 />
                 <small>{t('videoReconCustomFrameCountHint')}</small>
-              </label>
+              </label>}
 
               <label className={styles.numberField}>
                 <span>{t('videoReconCustomIterations')}</span>
@@ -375,7 +443,7 @@ export function VideoReconstructionDialog() {
                 <small>{t('videoReconCustomMaxResolutionHint')}</small>
               </label>
 
-            <fieldset className={styles.fieldset} disabled={submitting}>
+            {(!selection || summary.videos > 0) && <fieldset className={styles.fieldset} disabled={submitting}>
               <label className={styles.label}>{t('videoReconCustomMatching')}</label>
               <div className={styles.segmented}>
                 {MATCHING_OPTIONS.map((option) => (
@@ -394,7 +462,7 @@ export function VideoReconstructionDialog() {
                 ))}
               </div>
               <p className={styles.parameterHint}>{t('videoReconCustomMatchingHint')}</p>
-            </fieldset>
+            </fieldset>}
 
 
             {customValidationMessage ? (
@@ -420,6 +488,20 @@ export function VideoReconstructionDialog() {
           />
         </div>
 
+        {supportsNative && (
+          <label className={styles.toggleRow}>
+            <span>
+              <strong>{t('reconstruction.retain')}</strong>
+              <small>{t('reconstruction.retainHint')}</small>
+            </span>
+            <input
+              type="checkbox"
+              checked={retainProject}
+              disabled={submitting}
+              onChange={(event) => setRetainProject(event.target.checked)}
+            />
+          </label>
+        )}
         <button
           className={styles.advancedToggle}
           type="button"
@@ -456,7 +538,7 @@ export function VideoReconstructionDialog() {
           </div>
         ) : null}
 
-        {submitting && fileTarget && uploadProgress !== null ? (
+        {submitting && uploadProgress !== null ? (
           <div className={[styles.message, styles.uploading].join(' ')} role="status" aria-live="polite">
             <div className={styles.uploadProgressHeader}>
               <span>{t('videoReconUploadingFile')}</span>
@@ -473,7 +555,7 @@ export function VideoReconstructionDialog() {
           <div className={[styles.message, styles[message.tone]].join(' ')} role="status" aria-live="polite">
             {message.text}
           </div>
-        ) : dependencyMessage ? (
+        ) : dependencyMessage && (!engineAvailable || dependenciesChecking || !canGenerate) ? (
           <div className={[styles.message, dependenciesChecking ? styles.warning : engineAvailable ? styles.success : styles.error].join(' ')}>
             {dependencyMessage}
           </div>
@@ -499,7 +581,7 @@ export function VideoReconstructionDialog() {
               disabled={!canSubmit}
               icon={<SparklesIcon width={16} height={16} />}
             >
-              {submitting ? t('videoReconSubmitting') : t('videoReconStart')}
+              {submitting ? t('videoReconSubmitting') : t(selection ? 'reconstruction.start' : 'videoReconStart')}
             </Button>
           </div>
         </div>

@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState } from 'react';
 
 import { useTranslation } from 'react-i18next';
-import { Pencil } from 'lucide-react';
+import { Camera, Pencil } from 'lucide-react';
 
 import { Button } from '@/components/common/Button';
 import {
@@ -14,7 +14,8 @@ import {
   ShareIcon,
 } from '@/components/common/Icons';
 import { standardPhotoAccept, useImageDrop } from '@/hooks/useImageDrop';
-import { canEditModelAsset, formatDate, formatFileSize, resolveModelAssetSource } from '@/utils';
+import { selectCanGenerateModels, useAppStore } from '@/store';
+import { canEditModelAsset, formatDate, formatFileSize, RECONSTRUCTION_PHASES, resolveModelAssetSource } from '@/utils';
 import type { ModelAsset, ModelAssetProfileInput, ModelFormat } from '@/types';
 
 import styles from './ModelAssetDetailsPanel.module.css';
@@ -83,6 +84,8 @@ export function ModelAssetDetailsPanel({
   onClose,
 }: ModelAssetDetailsPanelProps) {
   const { t, i18n } = useTranslation();
+  const canGenerate = useAppStore(selectCanGenerateModels);
+  const openMaterials = useAppStore((state) => state.openMaterialReconstructionDialog);
   const coverInputRef = useRef<HTMLInputElement | null>(null);
   const [activeTab, setActiveTab] = useState<DetailsTab>('details');
   const [isEditing, setIsEditing] = useState(false);
@@ -100,6 +103,9 @@ export function ModelAssetDetailsPanel({
   const primaryFormat = (modelSource?.format ?? asset?.primary_format ?? asset?.formats?.[0] ?? 'ply').toUpperCase();
   const hasSourcePreview = Boolean(asset?.image_url || asset?.source_video_url);
   const generation = asset?.generation;
+  const durationFields = generation?.phase_durations
+    ? RECONSTRUCTION_PHASES.map((key) => [`reconTask.phases.${key}`, generation.phase_durations?.[key]] as const)
+    : Object.entries(generation?.stage_durations ?? {}).map(([key, value]) => [`modelAssetGenerationStage.${key}`, value] as const);
   const formatDuration = (value: number) => {
     if (value < 60) return t('modelAssetDurationSeconds', { seconds: Number(value.toFixed(1)) });
     const total = Math.round(value);
@@ -122,6 +128,14 @@ export function ModelAssetDetailsPanel({
     }
     if (generation.extracted_frames != null && generation.registered_frames != null) {
       generationFields.push([t('modelAssetRegisteredFrames'), `${generation.registered_frames} / ${generation.extracted_frames}`]);
+    }
+    if (generation.camera_count) {
+      generationFields.push([t('reconstruction.cameras'), String(generation.camera_count)]);
+    }
+    if (generation.previous_registered && generation.added_views) {
+      generationFields.push([t('reconstruction.registeredNew'), `${generation.added_registered} / ${generation.added_views}`]);
+      generationFields.push([t('reconstruction.method'), t(generation.initialization === 'parent'
+        ? 'reconstruction.incremental' : 'reconstruction.rebuild')]);
     }
     if (generation.training_iterations) {
       generationFields.push([t('modelAssetTrainingIterations'), generation.training_iterations.toLocaleString(i18n.language)]);
@@ -390,6 +404,19 @@ export function ModelAssetDetailsPanel({
         )}
       </div>
 
+      {canGenerate && asset.available && asset.reshoot_kind ? (
+        <div className={styles.reshoot}>
+          <Button
+            type="button"
+            icon={<Camera size={16} />}
+            onClick={() => openMaterials({ parent: asset })}
+            variant="secondary"
+            size="sm"
+          >
+            {t('reconstruction.reshoot')}
+          </Button>
+        </div>
+      ) : null}
       <div className={styles.tabs} role="tablist" aria-label={t('modelAssetDetailsTabs')}>
         <button
           type="button"
@@ -425,16 +452,16 @@ export function ModelAssetDetailsPanel({
                     ))}
                   </dl>
                 ) : <p>{t('modelAssetNoGenerationRecord')}</p>}
-                {generation?.stage_durations && Object.keys(generation.stage_durations).length ? (
+                {durationFields.some(([, seconds]) => seconds != null && Number.isFinite(seconds) && seconds >= 0) ? (
                   <details className={styles.generationStages}>
                     <summary>{t('modelAssetGenerationStages')}</summary>
                     <dl className={styles.fieldList}>
-                      {Object.entries(generation.stage_durations).filter(([, value]) => Number.isFinite(value) && value >= 0).map(([key, value]) => (
+                      {durationFields.map(([key, value]) => value != null && Number.isFinite(value) && value >= 0 ? (
                         <div key={key} className={styles.fieldRow}>
-                          <dt>{t(`modelAssetGenerationStage.${key}`, { defaultValue: t('modelAssetGenerationOther') })}</dt>
+                          <dt>{t(key, { defaultValue: t('modelAssetGenerationOther') })}</dt>
                           <dd>{formatDuration(value)}</dd>
                         </div>
-                      ))}
+                      ) : null)}
                     </dl>
                   </details>
                 ) : null}

@@ -32,6 +32,7 @@ export interface ModelGenerationSummary {
   recipe_version?: string;
   duration_seconds?: number;
   stage_durations?: Record<string, number>;
+  phase_durations?: Record<string, number>;
   started_at?: string;
   completed_at?: string;
   quality?: string;
@@ -43,6 +44,12 @@ export interface ModelGenerationSummary {
   extracted_frames?: number;
   registered_frames?: number;
   registration_ratio?: number;
+  source_count?: number;
+  previous_registered?: number;
+  added_views?: number;
+  added_registered?: number;
+  camera_count?: number;
+  initialization?: 'parent' | 'joint_rebuild' | 'sfm';
   training_iterations?: number;
   training_resolution?: number;
   max_splats?: number;
@@ -67,6 +74,9 @@ export interface ModelAsset {
   generation?: ModelGenerationSummary | null;
   source_generation_kind?: 'edited' | 'reconstruction';
   source_parent_asset_id?: string | null;
+  reconstruction_parent_id?: string | null;
+  reshoot_kind?: 'incremental' | 'rebuild' | null;
+  source_count?: number | null;
   quality?: string | null;
   id: string;
   name: string;

@@ -57,6 +57,7 @@ export function VideoReconstructionGuide() {
       onClose={closeGuide}
       title={t('videoReconGuideTitle')}
       size="lg"
+      portal
     >
       <div className={styles.root}>
         <section className={styles.hero}>
