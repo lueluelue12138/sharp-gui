@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useViewer } from '@/hooks/useViewer';
+import { createViewerCache } from '@/utils/viewerCache';
 import { useAppStore } from '@/store/useAppStore';
 import { fetchEditorSource } from '@/api/modelEditor';
 import { ControlsBar } from '@/components/layout/ControlsBar/ControlsBar';
@@ -15,22 +16,19 @@ import { resolveRevealEffectPreference, type RevealEffectId } from '@/utils/view
 import styles from './ViewerCanvas.module.css';
 
 export const ViewerCanvas: React.FC = () => {
-  const { currentModelUrl } = useAppStore();
-
-  // Using key to force re-mounting when model URL changes,
-  // implementing the "destroy and recreate" strategy from the original code
-  // to avoid texture overlap/cleanup issues.
+  const currentModelUrl = useAppStore((state) => state.currentModelUrl);
+  const [cache] = useState(createViewerCache);
   if (!currentModelUrl) return null;
 
   return (
     <div className={styles.container}>
-      <ViewerInstance key={currentModelUrl} />
+      <ViewerInstance cache={cache} url={currentModelUrl} />
     </div>
   );
 };
 
 // Internal component to handle the actual viewer lifecycle
-const ViewerInstance: React.FC = () => {
+const ViewerInstance: React.FC<{ cache: ReturnType<typeof createViewerCache>; url: string }> = ({ cache, url }) => {
   const [editorOpen, setEditorOpen] = useState(false);
   const [animationOpen, setAnimationOpen] = useState(false);
   const [portrait, setPortrait] = useState(false);
@@ -50,9 +48,22 @@ const ViewerInstance: React.FC = () => {
     resolveRevealEffectPreference(viewerDefaultRevealEffect),
   );
   const [replayToken, setReplayToken] = useState(0);
+  // Reset asset-specific UI before children can render the next model with
+  // the previous editor session. Keep the renderer and its WebGL context.
+  const [previousUrl, setPreviousUrl] = useState(url);
+  if (url !== previousUrl) {
+    setPreviousUrl(url);
+    setEditorOpen(false);
+    setEditorCheck(null);
+    setAnimationOpen(false);
+    setPortrait(false);
+    setStageSize(null);
+    setActiveEffect(resolveRevealEffectPreference(viewerDefaultRevealEffect));
+  }
   const viewerHook = useViewer(containerRef, {
     revealEffect: editorOpen || animationOpen ? 'none' : activeEffect,
     replayToken,
+    cache,
   });
   const { viewerRef, toggleGyro, xr: { isInXR } } = viewerHook;
 
@@ -84,7 +95,7 @@ const ViewerInstance: React.FC = () => {
       if (!abort.signal.aborted) setEditorCheck({ assetId: currentModelId, supported: false });
     });
     return () => abort.abort();
-  }, [currentModelId, currentModelSource, isOwnerAccess]);
+  }, [currentModelId, currentModelSource, isOwnerAccess, url]);
 
   useEffect(() => {
     if (!pendingModelEditorId || pendingModelEditorId !== currentModelId) return;
@@ -110,7 +121,7 @@ const ViewerInstance: React.FC = () => {
       <div ref={stageRef} className={[styles.stage, animationOpen && styles.animationStage].filter(Boolean).join(' ')}>
         <div ref={containerRef} className={styles.viewerTarget} style={stageSize ? { ...stageSize, left: '50%', top: '50%', transform: 'translate(-50%, -50%)' } : undefined} />
       </div>
-      <CameraAnimationPanel open={animationOpen} viewerRef={viewerRef} portrait={portrait} onPortraitChange={setPortrait} onResetView={() => viewerHook.resetCamera(false, true)} onClose={() => setAnimationOpen(false)} />
+      <CameraAnimationPanel key={url} open={animationOpen} viewerRef={viewerRef} portrait={portrait} onPortraitChange={setPortrait} onResetView={() => viewerHook.resetCamera(false, true)} onClose={() => setAnimationOpen(false)} />
       {editorOpen && currentModelId ? (
         <ModelEditor
           viewerRef={viewerHook.viewerRef}
@@ -155,7 +166,12 @@ const ViewerInstance: React.FC = () => {
             onReplay={() => setReplayToken((value) => value + 1)}
             onSelectEffect={setActiveEffect}
           />
-          <QuickControls debugInfo={viewerHook.debugInfo} isInXr={viewerHook.xr.isInXR} />
+          <QuickControls
+            debugInfo={viewerHook.debugInfo}
+            isInXr={viewerHook.xr.isInXR}
+            lens={viewerHook.lens}
+            adjustLens={viewerHook.adjustLens}
+          />
           <Help />
         </>
       ) : null}

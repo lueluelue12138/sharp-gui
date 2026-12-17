@@ -362,7 +362,9 @@ Check **Settings → Updates**: **Stable** uses formal releases, while **Latest*
 
 | Mode           | Action                          | Description                                                                |
 | -------------- | ------------------------------- | -------------------------------------------------------------------------- |
-| Quick Controls | Tap the gear button             | Adjust model scale, position, rotation, interaction direction, and quality |
+| Quick Controls | Tap the gear button             | Adjust the lens, model transform, interaction direction, and quality |
+| Focal length | Gear → Lens → Focal length | Zoom in place. Use the wheel to move the camera forward or back. |
+| Perspective | Click the subject, then Gear → Lens → Perspective | Change the relative size of near and distant objects while keeping the focus plane the same size. Reset the lens or switch models to clear the multipliers. |
 | Reveal Effects | Use the right-side effects rail | Switch or replay Magic / Spread / Unroll / Twister / Rain                  |
 | Gyroscope      | Tap "Gyro" button               | Tilt phone to control view                                                 |
 | Front View     | Tap "Front View" button         | Lock to front view, tap again free                                         |

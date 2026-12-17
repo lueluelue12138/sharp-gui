@@ -13,9 +13,9 @@ from flask import (
     send_file,
     send_from_directory,
 )
-from werkzeug.wsgi import FileWrapper
 
 from backend.services import model_assets, model_sources, photo_gallery
+from backend.services.static_files import media_file_wrapper
 
 bp = Blueprint("photo_gallery", __name__)
 
@@ -204,20 +204,6 @@ def source_thumbnail_response(paths, media_id, media_type):
     return response
 
 
-def video_file_wrapper(file, block_size):
-    """让 Werkzeug 继续处理 Range/If-Range，减少长视频的磁盘读取和 TLS 写入次数。"""
-    size = 256 * 1024
-    # 手机常用 bytes=0-1 或后缀范围探测容器，避免为小请求预读整块。
-    requested = request.range
-    if requested and len(requested.ranges) == 1:
-        start, end = requested.ranges[0]
-        if end is not None:
-            size = min(size, end - start)
-        elif start < 0:
-            size = min(size, -start)
-    return FileWrapper(file, max(block_size, size))
-
-
 def send_video_file(video_id):
     paths = get_paths()
     resolved = photo_gallery.resolve_media_path(
@@ -298,7 +284,7 @@ def send_video_file(video_id):
         return response
 
     # 保留生产 WSGI 服务器可能提供的原生 sendfile 包装器。
-    request.environ.setdefault("wsgi.file_wrapper", video_file_wrapper)
+    request.environ.setdefault("wsgi.file_wrapper", media_file_wrapper)
     response = send_from_directory(
         os.path.dirname(full_path),
         os.path.basename(full_path),

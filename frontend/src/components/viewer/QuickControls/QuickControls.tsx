@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as Icons from '@/components/common/Icons';
-import type { ViewerDebugInfo } from '@/hooks/useViewer';
+import type { useViewer, ViewerDebugInfo } from '@/hooks/useViewer';
 import { useAppStore } from '@/store';
 import styles from './QuickControls.module.css';
 
-interface QuickControlsProps {
+interface QuickControlsProps extends Pick<ReturnType<typeof useViewer>, 'lens' | 'adjustLens'> {
   isInXr: boolean;
   debugInfo: ViewerDebugInfo | null;
 }
@@ -51,6 +51,8 @@ function getOrientationReasonLabelKey(
 }
 
 function getFramingModeLabelKey(mode: ViewerDebugInfo['framingMode']): string {
+  if (mode === 'image-camera') return 'quickControlsImageCamera';
+  if (mode === 'subject-centered') return 'quickControlsSubjectCamera';
   if (mode === 'reconstruction-camera') return 'quickControlsDebugFramingModeReconstructionCamera';
   if (mode === 'bounds-centered') return 'quickControlsDebugFramingModeBoundsCentered';
   if (mode === 'bounds-default') return 'quickControlsDebugFramingModeBoundsDefault';
@@ -78,7 +80,7 @@ function DebugRow({ label, value }: { label: string; value: string }) {
   );
 }
 
-export function QuickControls({ isInXr, debugInfo }: QuickControlsProps) {
+export function QuickControls({ isInXr, debugInfo, lens, adjustLens }: QuickControlsProps) {
   const { t } = useTranslation();
   const [debugCopied, setDebugCopied] = useState(false);
   const {
@@ -179,7 +181,10 @@ export function QuickControls({ isInXr, debugInfo }: QuickControlsProps) {
           <button
             className={styles.resetBtn}
             type="button"
-            onClick={resetViewerQuickControlsForCurrentModel}
+            onClick={() => {
+              resetViewerQuickControlsForCurrentModel();
+              adjustLens({ focal: 1, perspective: 1 });
+            }}
             disabled={controlsDisabled}
           >
             <Icons.ResetIcon />
@@ -190,6 +195,36 @@ export function QuickControls({ isInXr, debugInfo }: QuickControlsProps) {
         {controlsDisabled && (
           <p className={styles.disabledHint}>{disabledHint}</p>
         )}
+
+        <div className={styles.section}>
+          <div className={styles.lensHeader}>
+            <div className={styles.sectionTitle}>{t('quickControlsLens')}</div>
+            <button type="button" className={styles.resetBtn} disabled={controlsDisabled}
+              onClick={() => adjustLens({ focal: 1, perspective: 1 })}>
+              <Icons.ResetIcon />
+              <span>{t('quickControlsLensReset')}</span>
+            </button>
+          </div>
+          {(['focal', 'perspective'] as const).map((key) => (
+            <label key={key} className={styles.field}>
+              <span className={styles.fieldLabel}>
+                {t(key === 'focal' ? 'quickControlsFocal' : 'quickControlsPerspective')}
+              </span>
+              <input
+                type="range"
+                min={key === 'focal' ? 0.25 : 0.5}
+                max={key === 'focal' ? 4 : 2}
+                step="0.01"
+                value={lens[key]}
+                aria-valuetext={`${formatValue(lens[key])}×`}
+                onChange={(event) => adjustLens({ [key]: Number(event.target.value) })}
+                disabled={controlsDisabled}
+              />
+              <span className={styles.fieldValue}>{formatValue(lens[key])}×</span>
+            </label>
+          ))}
+          <p className={styles.lensHint}>{t('quickControlsLensHint')}</p>
+        </div>
 
         <div className={styles.section}>
           <div className={styles.sectionTitle}>{t('quickControlsTransform')}</div>

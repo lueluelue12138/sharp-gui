@@ -5,6 +5,7 @@ import { SparkRenderer, SplatMesh } from '@sparkjsdev/spark';
 import { getSplatFileTypeFromFormat } from '@/constants/spark';
 import { DEFAULT_VIEWER_TRANSFORM } from '@/constants/viewerCoordinates';
 import { DEFAULT_CAMERA_CONFIG } from '@/utils/camera';
+import { estimateOpeningView, getLocalBounds } from '@/utils/viewerFraming';
 import { getShareBoundsView } from '@/utils/shareFraming';
 import { composeViewerModelQuaternion, getReconstructionCameraView } from '@/utils/viewerRuntime';
 import { resolveViewerOrientation } from '@/utils/viewerOrientation';
@@ -185,12 +186,15 @@ export function createShareScene(
     mesh.scale.setScalar(Math.min(20, Math.max(0.05, transform.scale)));
     scene.add(mesh); mesh.updateMatrixWorld(true);
     try {
-      const localBounds = mesh.getBoundingBox(true).clone().applyMatrix4(mesh.matrixWorld);
-      if (!localBounds.isEmpty() && localBounds.min.toArray().concat(localBounds.max.toArray()).every(Number.isFinite)) bounds = localBounds;
+      const localBounds = getLocalBounds(mesh)?.applyMatrix4(mesh.matrixWorld);
+      if (localBounds && !localBounds.isEmpty() && localBounds.min.toArray().concat(localBounds.max.toArray()).every(Number.isFinite)) bounds = localBounds;
     } catch { /* Streamed formats may not expose a finite full-model bound. */ }
     initialView = () => {
       const saved = getReconstructionCameraView(manifest.viewerCamera, mesh!.matrixWorld, camera.aspect);
       if (saved) return saved;
+      const sampled = estimateOpeningView(mesh!, camera.aspect, orientation,
+        !manifest.sourceMediaType || manifest.sourceMediaType === 'image');
+      if (sampled) return sampled;
       const base = { position: new THREE.Vector3(0, 0, 1), target: new THREE.Vector3(0, 0, -9), up: new THREE.Vector3(0, 1, 0), fov: DEFAULT_CAMERA_CONFIG.fov };
       if (!bounds) return base;
       const center = bounds.getCenter(new THREE.Vector3());

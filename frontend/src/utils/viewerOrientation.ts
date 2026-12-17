@@ -27,7 +27,7 @@ export function resolveViewerOrientation(
     };
   }
 
-  if (input.sourceMediaType === 'video') {
+  if (input.sourceMediaType === 'video' || input.sourceMediaType === 'multiview') {
     return {
       mode: 'y-front',
       reason: 'source-video',

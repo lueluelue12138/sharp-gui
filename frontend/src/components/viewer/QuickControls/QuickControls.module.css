@@ -140,6 +140,24 @@
   font-weight: 700;
 }
 
+.lensHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.lensHeader .sectionTitle {
+  margin: 0;
+}
+
+.lensHint {
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  margin: 0;
+}
+
 .presetGrid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -182,6 +200,7 @@
 }
 
 .field input[type='range'] {
+  min-width: 0;
   width: 100%;
   margin: 0;
 }
@@ -269,7 +288,8 @@
 
   .panel {
     width: min(92vw, 320px);
-    max-height: 58vh;
+    max-height: min(42dvh, 360px);
+    overscroll-behavior: contain;
   }
 
   .presetBtn,

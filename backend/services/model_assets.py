@@ -1243,6 +1243,47 @@ def save_file_storage(file_storage, target_path, max_bytes):
         raise
 
 
+def find_matching_preview(paths, items, path, fmt):
+    """导入时只核对同格式、同大小的库内候选。文件名和大小不能证明相机匹配。"""
+    if not path or not is_controlled_path(paths, path, paths.model_asset_import_folder):
+        return None
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return None
+    if not size:
+        return None
+    for asset in items:
+        # The editor bakes its calibration into the file. Its separate view
+        # belongs to that edit session, not to a bare reconstruction copy.
+        if asset.get('viewer_orientation') != VIEWER_ORIENTATION_Y_FRONT or asset.get('viewer_transform'):
+            continue
+        camera = normalize_viewer_camera(asset.get('viewer_camera'))
+        if not camera or not asset.get('available'):
+            continue
+        for descriptor in asset.get('files') or []:
+            if descriptor.get('format') != fmt or descriptor.get('size') != size:
+                continue
+            filename = descriptor.get('filename')
+            if not filename or filename != os.path.basename(filename):
+                continue
+            root = paths.model_asset_import_folder if asset.get('is_imported') else paths.output_folder
+            candidate = os.path.join(root, filename)
+            if not is_controlled_path(paths, candidate, root):
+                continue
+            try:
+                with open(path, 'rb') as incoming, open(candidate, 'rb') as existing:
+                    while True:
+                        block = incoming.read(1024 * 1024)
+                        if block != existing.read(1024 * 1024):
+                            break
+                        if not block:
+                            return camera
+            except OSError:
+                continue
+    return None
+
+
 def import_model_assets(paths, files):
     if len(files) > MAX_IMPORT_FILES:
         return {
@@ -1346,6 +1387,18 @@ def import_model_assets(paths, files):
     imported = []
     if new_records:
         try:
+            # No bulk file I/O under the catalog lock or during ordinary previews.
+            candidates = None
+            for record in new_records.values():
+                if record['source_media_type'] == 'image' or record['format'] not in ('ply', 'spz'):
+                    continue
+                if candidates is None:
+                    items, _ = get_catalog_items(paths)
+                    candidates = items.values()
+                path = resolve_workspace_relative_path(paths, record['model_path'])
+                camera = find_matching_preview(paths, candidates, path, record['format'])
+                if camera:
+                    record['viewer_camera'] = camera
             with _INDEX_LOCK:
                 index = read_asset_index(paths)
                 if "catalog" not in index:

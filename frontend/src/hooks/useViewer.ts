@@ -1,7 +1,7 @@
 import { useEffect, useRef, useCallback, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { SparkRenderer, SplatMesh, SplatFileType } from '@sparkjsdev/spark';
+import { PackedSplats, SparkRenderer, SplatMesh, SplatFileType } from '@sparkjsdev/spark';
 import { useAppStore } from '@/store/useAppStore';
 import {
   applyLodPresetToMesh,
@@ -11,6 +11,9 @@ import {
   getSplatFileTypeFromFormat,
   hasLodComparisonData,
 } from '@/constants/spark';
+import { estimateOpeningView, getLocalBounds, lensFieldOfView } from '@/utils/viewerFraming';
+import { createPreviewSchedule } from '@/utils/viewerRender';
+import { createViewerCache, modelValidator } from '@/utils/viewerCache';
 import { DEFAULT_CAMERA_CONFIG } from '@/utils/camera';
 import {
   applyRevealEffectToMesh,
@@ -44,6 +47,8 @@ const DEBUG_UPDATE_INTERVAL_MS = 250;
 
 type ViewerFramingMode =
   | 'default'
+  | 'image-camera'
+  | 'subject-centered'
   | 'reconstruction-camera'
   | 'bounds-centered'
   | 'bounds-default'
@@ -128,7 +133,8 @@ function getSplatWorldBoundingBox(splatMesh: SplatMesh): THREE.Box3 | null {
     return null;
   }
 
-  const bbox = splatMesh.getBoundingBox(true).clone();
+  const bbox = getLocalBounds(splatMesh);
+  if (!bbox) return null;
   splatMesh.updateMatrixWorld(true);
   bbox.applyMatrix4(splatMesh.matrixWorld);
 
@@ -148,6 +154,7 @@ function getControlsLimitConfig(
 function applyControlLimits(
   controls: OrbitControls,
   limitsEnabled: boolean,
+  openingOffset?: THREE.Vector3,
 ): void {
   const config = getControlsLimitConfig(limitsEnabled);
 
@@ -155,6 +162,14 @@ function applyControlLimits(
   controls.maxAzimuthAngle = config.maxAzimuth;
   controls.minPolarAngle = config.minPolar;
   controls.maxPolarAngle = config.maxPolar;
+  if (limitsEnabled && openingOffset && openingOffset.lengthSq() > 0) {
+    // The registered pose is still reachable after toggling front-view limits.
+    const orbit = new THREE.Spherical().setFromVector3(openingOffset);
+    controls.minAzimuthAngle = Math.max(-Math.PI, Math.min(config.minAzimuth, orbit.theta - 0.01));
+    controls.maxAzimuthAngle = Math.min(Math.PI, Math.max(config.maxAzimuth, orbit.theta + 0.01));
+    controls.minPolarAngle = Math.min(config.minPolar, orbit.phi - 0.01);
+    controls.maxPolarAngle = Math.max(config.maxPolar, orbit.phi + 0.01);
+  }
 }
 
 function applySplatTransform(
@@ -241,19 +256,47 @@ export interface ViewerContext {
   orientationReason: ViewerOrientationReason;
   loadGeneration: number;
   modelLoadKey: string | null;
+  openingOffset?: THREE.Vector3;
 }
 
 interface UseViewerOptions {
   revealEffect: RevealEffectId;
   replayToken: number;
+  cache?: ReturnType<typeof createViewerCache>;
 }
 
 export const useViewer = (
   containerRef: React.RefObject<HTMLDivElement | null>,
-  { revealEffect, replayToken }: UseViewerOptions,
+  { revealEffect, replayToken, cache }: UseViewerOptions,
 ) => {
   const viewerRef = useRef<ViewerContext | null>(null);
+  const [decodedCache] = useState(() => cache ?? createViewerCache());
   const revealEffectRuntimeRef = useRef(createRevealEffectRuntime());
+  const cameraAction = useRef(0);
+  const initialFov = useRef(DEFAULT_CAMERA_CONFIG.fov);
+  const lensRef = useRef({ focal: 1, perspective: 1 });
+  const [lens, setLens] = useState(lensRef.current);
+  const adjustLens = useCallback((patch: Partial<typeof lensRef.current>) => {
+    const ctx = viewerRef.current;
+    if (!ctx?.splatMesh || ctx.editorActive || ctx.animationActive || ctx.renderer.xr.isPresenting) return;
+    cameraAction.current++;
+    const { camera, controls } = ctx;
+    const current = lensRef.current;
+    const next = { ...current, ...patch };
+    if (next.perspective !== current.perspective) {
+      const distance = controls.getDistance();
+      if (distance <= 0) return;
+      const desired = clamp(distance * next.perspective / current.perspective,
+        controls.minDistance, controls.maxDistance);
+      camera.position.sub(controls.target).setLength(desired).add(controls.target);
+      next.perspective = current.perspective * desired / distance;
+    }
+    camera.fov = lensFieldOfView(initialFov.current, next.focal * next.perspective);
+    camera.updateProjectionMatrix();
+    controls.update();
+    lensRef.current = next;
+    setLens(next);
+  }, []);
   const lastDebugUpdateRef = useRef(0);
   const modelLoadGenerationRef = useRef(0);
   const activeModelLoadingGenerationRef = useRef<number | null>(null);
@@ -423,6 +466,7 @@ export const useViewer = (
 
     const activeCtx = ctx;
     const c = activeCtx.controls;
+    const action = ++cameraAction.current;
     const resetLoadGeneration = activeCtx.loadGeneration;
     const resetModelLoadKey = activeCtx.modelLoadKey;
     const isCurrentReset = () => isViewerLoadCurrent({
@@ -432,6 +476,7 @@ export const useViewer = (
       context: activeCtx,
       activeContext: viewerRef.current,
     })
+      && cameraAction.current === action
       && activeCtx.loadGeneration === resetLoadGeneration
       && !activeCtx.editorActive
       && (!activeCtx.animationActive || fromAnimation)
@@ -453,19 +498,26 @@ export const useViewer = (
         activeCtx.splatMesh.matrixWorld,
         activeCtx.camera.aspect,
       ) : null;
-    activeCtx.camera.fov = reconstructionView?.fov ?? DEFAULT_CAMERA_CONFIG.fov;
-    activeCtx.camera.updateProjectionMatrix();
+    const sampledView = !reconstructionView && activeCtx.splatMesh && !activeCtx.renderer.xr.isPresenting
+      ? estimateOpeningView(activeCtx.splatMesh, activeCtx.camera.aspect, activeCtx.orientationMode,
+        !model?.sourceMediaType || model.sourceMediaType === 'image')
+      : null;
+    const opening = reconstructionView ?? sampledView;
+    initialFov.current = opening?.fov ?? DEFAULT_CAMERA_CONFIG.fov;
+    lensRef.current = { focal: 1, perspective: 1 };
+    setLens(lensRef.current);
+    activeCtx.camera.fov = initialFov.current;
 
     activeCtx.lastFramingMode = 'default';
 
     if (
-      !reconstructionView && activeCtx.splatMesh &&
+      !opening && activeCtx.splatMesh &&
       !activeCtx.renderer.xr.isPresenting
     ) {
       activeCtx.lastFramingMode = 'bounds-unavailable';
       if (typeof activeCtx.splatMesh.getBoundingBox === 'function') {
         try {
-          const bounds = refreshDebugBounds(activeCtx);
+          const bounds = activeCtx.debugBounds ?? refreshDebugBounds(activeCtx);
           if (bounds) {
             const view = getBoundsCameraView(
               bounds,
@@ -484,35 +536,34 @@ export const useViewer = (
       }
     }
 
-    if (reconstructionView) {
-      targetPos = reconstructionView.position;
-      targetLookAt.copy(reconstructionView.target);
-      targetUp.copy(reconstructionView.up);
-      activeCtx.lastFramingMode = 'reconstruction-camera';
+    if (opening) {
+      targetPos = opening.position;
+      targetLookAt.copy(opening.target);
+      targetUp.copy(opening.up);
+      activeCtx.lastFramingMode = sampledView?.mode ?? 'reconstruction-camera';
     }
+
+    // Flush orbit inertia before restoring a pose, especially after switching assets.
+    const damping = c.enableDamping;
+    c.enableDamping = false;
+    c.update();
+    c.enableDamping = damping;
 
     const startPos = c.object.position.clone();
     const startLookAt = c.target.clone();
     const startUp = c.object.up.clone();
     // Animation keeps its free camera limits; reset changes only the viewpoint.
-    if (!fromAnimation) applyControlLimits(c, useAppStore.getState().isLimitsOn);
+    activeCtx.openingOffset = reconstructionView ? targetPos.clone().sub(targetLookAt) : undefined;
+    if (!fromAnimation) applyControlLimits(c, useAppStore.getState().isLimitsOn, activeCtx.openingOffset);
     const distance = targetPos.distanceTo(targetLookAt);
     if (!fromAnimation) {
-      c.minDistance = reconstructionView ? Math.min(DEFAULT_CAMERA_CONFIG.minDistance, distance * 0.05)
-        : DEFAULT_CAMERA_CONFIG.minDistance;
-      c.maxDistance = reconstructionView ? Math.max(DEFAULT_CAMERA_CONFIG.maxDistance, distance * 10)
-        : DEFAULT_CAMERA_CONFIG.maxDistance;
+      c.minDistance = Math.max(1e-5, Math.min(DEFAULT_CAMERA_CONFIG.minDistance, distance * 0.01));
+      c.maxDistance = Math.max(DEFAULT_CAMERA_CONFIG.maxDistance, distance * 10);
+      const extent = activeCtx.debugBounds?.getSize(new THREE.Vector3()).length() ?? 0;
+      activeCtx.camera.near = Math.min(DEFAULT_CAMERA_CONFIG.near, c.minDistance * 0.1);
+      activeCtx.camera.far = Math.max(DEFAULT_CAMERA_CONFIG.far, extent * 2 + c.maxDistance);
     }
-    if (reconstructionView && !fromAnimation) {
-      // Keep front-view limits from clamping away the registered starting viewpoint.
-      const offset = targetPos.clone().sub(targetLookAt);
-      const azimuth = Math.atan2(offset.x, offset.z);
-      const polar = Math.acos(clamp(offset.y / distance, -1, 1));
-      c.minAzimuthAngle = Math.min(c.minAzimuthAngle, azimuth - 0.01);
-      c.maxAzimuthAngle = Math.max(c.maxAzimuthAngle, azimuth + 0.01);
-      c.minPolarAngle = Math.min(c.minPolarAngle, polar - 0.01);
-      c.maxPolarAngle = Math.max(c.maxPolarAngle, polar + 0.01);
-    }
+    activeCtx.camera.updateProjectionMatrix();
 
     const startTime = performance.now();
     const duration = DEFAULT_CAMERA_CONFIG.resetAnimationDuration;
@@ -580,6 +631,7 @@ export const useViewer = (
     const container = containerRef.current;
     let isDisposed = false;
 
+    const listeners = new AbortController();
     const initViewer = () => {
       if (isDisposed) return; // Prevent re-initialization if already disposed
       if (!containerRef.current) return; // Ensure container still exists
@@ -608,7 +660,7 @@ export const useViewer = (
         camera.position.set(...DEFAULT_CAMERA_CONFIG.initialPosition);
 
         // Renderer — antialias: false per Spark recommendation (splats don't benefit)
-        const renderer = new THREE.WebGLRenderer({ antialias: false, alpha: true });
+        const renderer = new THREE.WebGLRenderer({ antialias: false, alpha: true, powerPreference: 'high-performance' });
 
         // If High Fidelity is ON, use native device pixel ratio without capping to unleash max sharpness
         renderer.setPixelRatio(isHighFidelity ? window.devicePixelRatio : Math.min(window.devicePixelRatio, 2));
@@ -630,6 +682,7 @@ export const useViewer = (
         };
         controls.enableDamping = true;
         controls.dampingFactor = 0.05;
+        controls.addEventListener('start', () => { cameraAction.current++; });
         controls.maxDistance = DEFAULT_CAMERA_CONFIG.maxDistance;
         controls.maxPolarAngle = 180 * THREE.MathUtils.DEG2RAD; // 180deg
 
@@ -647,6 +700,7 @@ export const useViewer = (
           coneFoveate: effectivePreset.coneFoveate,
         });
         scene.add(sparkRenderer);
+        const shouldRender = createPreviewSchedule(sparkRenderer);
 
         // Render loop
         renderer.setAnimationLoop(() => {
@@ -668,19 +722,22 @@ export const useViewer = (
           if (overview) { overview.controls.update(); overview.update(); }
 
           const activeContext = viewerRef.current;
+          const state = useAppStore.getState();
           if (
-            activeContext
-            && activeContext.modelLoadKey === getViewerModelLoadKey(
-              useAppStore.getState().currentModelDescriptor,
-            )
-            && useAppStore.getState().quickControlsOpen
+            activeContext && state.quickControlsOpen
             && now - lastDebugUpdateRef.current >= DEBUG_UPDATE_INTERVAL_MS
+            && activeContext.modelLoadKey === getViewerModelLoadKey(state.currentModelDescriptor)
           ) {
             lastDebugUpdateRef.current = now;
             setDebugInfo(getViewerDebugInfo(activeContext));
           }
 
-          renderer.render(scene, overview?.camera ?? camera);
+          const continuous = Boolean(overview || activeContext?.editorActive || activeContext?.animationActive
+            || renderer.xr.isPresenting || state.isLodEnabled || state.usedRadLastLoad);
+          if (shouldRender(now, camera, activeMesh ?? null, state.isHighFidelity ? 'detail' : state.quickPresetMode,
+            continuous, renderer.domElement.width, renderer.domElement.height)) {
+            renderer.render(scene, overview?.camera ?? camera);
+          }
         });
 
         // ── Click-to-focus: raycast on click → orbit around hit point ──
@@ -701,6 +758,7 @@ export const useViewer = (
 
           const ctx = viewerRef.current;
           if (!ctx?.splatMesh) return;
+          const focusAction = ++cameraAction.current;
           const focusLoadGeneration = ctx.loadGeneration;
           const focusModelLoadKey = ctx.modelLoadKey;
           const isCurrentFocus = () => isViewerLoadCurrent({
@@ -710,6 +768,7 @@ export const useViewer = (
             context: ctx,
             activeContext: viewerRef.current,
           })
+            && cameraAction.current === focusAction
             && ctx.loadGeneration === focusLoadGeneration
             && !ctx.editorActive
             && !ctx.animationActive
@@ -751,8 +810,8 @@ export const useViewer = (
           showFocusRing(e.clientX - rect.left, e.clientY - rect.top, container);
         };
 
-        renderer.domElement.addEventListener('pointerdown', onPointerDown);
-        renderer.domElement.addEventListener('pointerup', onPointerUp);
+        renderer.domElement.addEventListener('pointerdown', onPointerDown, { signal: listeners.signal });
+        renderer.domElement.addEventListener('pointerup', onPointerUp, { signal: listeners.signal });
 
         viewerRef.current = {
           camera,
@@ -791,45 +850,36 @@ export const useViewer = (
           ctx.cameraOverview.camera.aspect = w / h;
           ctx.cameraOverview.camera.updateProjectionMatrix();
         }
-        if (!ctx.animationActive && ctx.lastFramingMode === 'reconstruction-camera' && ctx.splatMesh) {
-          const view = getReconstructionCameraView(
-            useAppStore.getState().currentModelDescriptor?.viewerCamera,
-            ctx.splatMesh.matrixWorld,
-            ctx.camera.aspect,
-          );
-          if (view) ctx.camera.fov = view.fov;
+        if (!ctx.animationActive && !ctx.editorActive && ctx.splatMesh) {
+          const view = ctx.lastFramingMode === 'image-camera'
+            ? estimateOpeningView(ctx.splatMesh, ctx.camera.aspect, ctx.orientationMode, true)
+            : getReconstructionCameraView(useAppStore.getState().currentModelDescriptor?.viewerCamera,
+              ctx.splatMesh.matrixWorld, ctx.camera.aspect);
+          if (view) {
+            initialFov.current = view.fov;
+            ctx.camera.fov = lensFieldOfView(view.fov, lensRef.current.focal * lensRef.current.perspective);
+          }
         }
         ctx.camera.updateProjectionMatrix();
         ctx.renderer.setSize(w, h);
+        ctx.sparkRenderer.setDirty();
       });
     });
     resizeObserver.observe(container);
 
-    // Re-initialize if container ref changes or if high fidelity setting is toggled
+    // Switching fidelity should not re-fetch or decode the model.
     let lastHF = useAppStore.getState().isHighFidelity;
     const unsubscribeHF = useAppStore.subscribe((state) => {
       const newHF = state.isHighFidelity;
       if (newHF !== lastHF) {
         lastHF = newHF;
-        // Hard tear-down and re-init to apply new pixelRatio properly
-        if (viewerRef.current) {
-          viewerRef.current.disposed = true;
-          viewerRef.current.renderer.domElement.removeEventListener('pointerdown', () => { });
-          viewerRef.current.renderer.domElement.removeEventListener('pointerup', () => { });
-          viewerRef.current.renderer.setAnimationLoop(null);
-          viewerRef.current.splatMesh?.dispose();
-          viewerRef.current.scene.remove(viewerRef.current.sparkRenderer);
-          viewerRef.current.sparkRenderer.geometry?.dispose();
-          viewerRef.current.sparkRenderer.material?.dispose();
-          viewerRef.current.controls.dispose();
-          viewerRef.current.renderer.dispose();
-          viewerRef.current.renderer.domElement.remove();
-          viewerRef.current = null;
-          setIsViewerReady(false);
-          if (containerRef.current) containerRef.current.innerHTML = ''; // Clear container
+        const ctx = viewerRef.current;
+        if (ctx && !ctx.renderer.xr.isPresenting) {
+          ctx.renderer.setPixelRatio(newHF ? window.devicePixelRatio : Math.min(window.devicePixelRatio, 2));
+          ctx.sparkRenderer.blurAmount = newHF ? 0 : 0.3;
+          ctx.sparkRenderer.preBlurAmount = 0;
+          ctx.sparkRenderer.setDirty();
         }
-        initViewer();
-        // Let the other useEffect reload the model since the canvas is fresh.
       }
     }
     );
@@ -903,15 +953,15 @@ export const useViewer = (
       unsubscribeTransform();
       unsubscribeInteraction();
       resizeObserver.disconnect();
+      listeners.abort();
 
       const ctx = viewerRef.current;
       if (ctx) {
         ctx.disposed = true;
-        ctx.renderer.domElement.removeEventListener('pointerdown', () => { });
-        ctx.renderer.domElement.removeEventListener('pointerup', () => { });
         ctx.renderer.setAnimationLoop(null);
-        ctx.splatMesh?.dispose();
+        if (ctx.splatMesh) decodedCache.release(ctx.splatMesh);
         ctx.scene.remove(ctx.sparkRenderer);
+        ctx.sparkRenderer.dispose();
         ctx.sparkRenderer.geometry?.dispose();
         ctx.sparkRenderer.material?.dispose();
         ctx.controls.dispose();
@@ -927,6 +977,7 @@ export const useViewer = (
   }, [
     containerRef,
     applyCurrentInteractionSettings,
+    decodedCache,
     applyCurrentLodSettings,
     applyCurrentTransformSettings,
     getViewerDebugInfo,
@@ -936,6 +987,9 @@ export const useViewer = (
 
   // ── Load Model ──────────────────────────────────────────────────────
   useEffect(() => {
+    // initViewer assigns the ref before the first ready-state render. Starting
+    // a load in both effects would fetch and decode the same file twice.
+    if (!isViewerReady) return;
     const loadGeneration = modelLoadGenerationRef.current + 1;
     modelLoadGenerationRef.current = loadGeneration;
     const ctx = viewerRef.current;
@@ -944,7 +998,8 @@ export const useViewer = (
       if (ctx) {
         if (ctx.splatMesh) {
           ctx.scene.remove(ctx.splatMesh);
-          ctx.splatMesh.dispose();
+          ctx.sparkRenderer.clearSplats();
+          decodedCache.release(ctx.splatMesh);
           ctx.splatMesh = null;
         }
         ctx.debugBounds = null;
@@ -995,9 +1050,12 @@ export const useViewer = (
     ctx.modelLoadKey = currentModelLoadKey;
     setDebugInfo(null);
 
+    const cacheKey = JSON.stringify([currentModelLoadKey, currentModelReloadToken]);
+    const cached = decodedCache.take(cacheKey);
     if (ctx.splatMesh) {
       ctx.scene.remove(ctx.splatMesh);
-      ctx.splatMesh.dispose();
+      ctx.sparkRenderer.clearSplats();
+      decodedCache.release(ctx.splatMesh);
       ctx.splatMesh = null;
     }
 
@@ -1046,10 +1104,14 @@ export const useViewer = (
             setLoadingProgress(Math.min(95, ratio * 95));
           };
 
-          // Prefer public 2.0 options and keep LoD toggles runtime-switchable.
+          const cacheable = !lodEnabled && !paged && url === currentModelUrl && url.startsWith('/files/')
+            && (fileType === SplatFileType.PLY || fileType === SplatFileType.SPZ);
+          const tag = cacheable ? modelValidator(url, currentModelSize) : null;
+          const validated = cached && tag && await tag;
+          const data = validated && cached && validated === await cached.tag ? cached.data : null;
+          if (!isCurrentLoad()) throw new DOMException('Cancelled', 'AbortError');
           const mesh = new SplatMesh({
-            url,
-            fileType,
+            ...(data ? { packedSplats: new PackedSplats(data), splatEncoding: data.splatEncoding } : { url, fileType }),
             ...(lodEnabled ? { lod: true, nonLod: true } : {}),
             enableLod: lodEnabled && state.lodCompareMode === 'lod',
             lodScale: effectivePreset.lodSplatScale,
@@ -1062,6 +1124,7 @@ export const useViewer = (
           });
           try {
             await mesh.initialized;
+            if (tag) decodedCache.track(mesh, cacheKey, tag);
             return mesh;
           } catch (error) {
             // Failed RAD/streaming initialization may keep internal fetchers alive if not disposed.
@@ -1124,7 +1187,6 @@ export const useViewer = (
         ctx.splatMesh = splatMesh;
         applyRevealEffectToMesh(revealEffectRuntimeRef.current, splatMesh);
         applyCurrentTransformSettings();
-        refreshDebugBounds(ctx);
 
         if (!isCurrentLoad()) {
           ctx.scene.remove(splatMesh);
@@ -1145,13 +1207,8 @@ export const useViewer = (
         activeModelLoadingGenerationRef.current = null;
         setLoading(false);
 
-        // Apply limits and reset camera after model loads
-        applyLimits();
-        const navigationState = useAppStore.getState();
-        const opensEditor = navigationState.pendingModelEditorId !== null
-          && navigationState.pendingModelEditorId === navigationState.currentModelId;
-        // Establish the full initial view before the editor takes over the controls.
-        resetCamera(!opensEditor);
+        // Never interpolate from the previous model's coordinates on first paint.
+        resetCamera(false);
       } catch (error) {
         if (isCurrentLoad()) {
           console.error('[Viewer] Error loading model:', error);
@@ -1174,6 +1231,7 @@ export const useViewer = (
   }, [
     currentModelLoadKey,
     currentModelReloadToken,
+    decodedCache,
     isViewerReady,
     applyCurrentLodSettings,
     applyCurrentTransformSettings,
@@ -1192,7 +1250,7 @@ export const useViewer = (
     if (!ctx) return;
 
     const c = ctx.controls;
-    applyControlLimits(c, isLimitsOn);
+    applyControlLimits(c, isLimitsOn, ctx.openingOffset);
     c.update();
   }, [isLimitsOn]);
 
@@ -1211,5 +1269,7 @@ export const useViewer = (
     joystick,
     xr,
     debugInfo,
+    lens,
+    adjustLens,
   };
 };

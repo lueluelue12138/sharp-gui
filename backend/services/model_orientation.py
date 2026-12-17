@@ -47,7 +47,7 @@ def normalize_viewer_camera(value):
         if not (1 < fov < 179 and 0.01 < aspect < 100):
             return None
         return {**vectors, 'fov_y_degrees': fov, 'aspect': aspect}
-    except (TypeError, ValueError, KeyError):
+    except (TypeError, ValueError, KeyError, OverflowError):
         return None
 
 

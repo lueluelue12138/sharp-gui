@@ -9,6 +9,10 @@ import { getShareBoundsView } from './shareFraming.js';
 import { getNextModelReloadToken } from './modelPreviewState.js';
 import { resolveViewerOrientation } from './viewerOrientation.js';
 import { detectImportedModelOrientation, hasMlSharpPlyHeader } from './importedModelPreview.js';
+import { estimateOpeningView, getLocalBounds, lensFieldOfView, measureShape } from './viewerFraming.js';
+import { createPreviewSchedule } from './viewerRender.js';
+import { createViewerCache } from './viewerCache.js';
+import type { SparkRenderer, SplatMesh } from '@sparkjsdev/spark';
 import {
   composeViewerModelQuaternion,
   getBoundsCameraView,
@@ -28,6 +32,100 @@ const cameraHint: ViewerCameraHint = {
   position: [1, 2, 3], target: [1, 2, 6], up: [0, 1, 0],
   fov_y_degrees: 50, aspect: 16 / 9,
 };
+
+describe('preview framing and motion', () => {
+  function imageSample(i: number) {
+    const depth = i % 3 === 0 ? 2 : 250;
+    return {
+      center: new THREE.Vector3(depth * ((i % 100) - 49.5) / 500,
+        depth * (Math.floor(i / 100) - 49.5) / 333, depth),
+      opacity: 1,
+    };
+  }
+
+  it('recovers a narrow photo cone despite a distant background, independent of geometry scale', () => {
+    const mesh = { packedSplats: { numSplats: 10000, getSplat: imageSample },
+      matrixWorld: new THREE.Matrix4().makeScale(2, -2, -2) } as unknown as SplatMesh;
+    const view = estimateOpeningView(mesh, 16 / 9, 'default', true)!;
+    assert.equal(view.mode, 'image-camera');
+    assert.ok(view.fov > 16 && view.fov < 18);
+    assert.ok(view.position.length() < 1e-7);
+    assert.ok(view.target.z >= -6 && view.target.z <= -4);
+    assert.ok(estimateOpeningView(mesh, 0.4, 'default', true)!.fov > view.fov);
+    assert.equal(estimateOpeningView(mesh, 1, 'default', false), null);
+    assert.equal(estimateOpeningView(mesh, 1, 'y-front', false)?.mode, 'subject-centered');
+    assert.equal(resolveViewerOrientation({ sourceMediaType: 'multiview' }).mode, 'y-front');
+    assert.equal(measureShape(10, imageSample).photo, null);
+  });
+
+  it('keeps a compact subject in front of the camera despite extreme and invisible outliers', () => {
+    const shape = measureShape(4096, i => ({
+      center: i % 7 ? new THREE.Vector3(1 + Math.sin(i), 2 + Math.cos(i), i % 3)
+        : new THREE.Vector3(1e5, 3e4, -8e4),
+      opacity: i % 13 ? 1 : 0,
+    }));
+    assert.ok(shape.subject && shape.subject.center.length() < 6 && shape.subject.radius < 2);
+    assert.equal(shape.photo, null);
+  });
+
+  it('keeps focus-plane size under perspective changes and allows independent focal adjustment', () => {
+    const halfHeight = (fov: number, distance: number) => distance * Math.tan(fov * Math.PI / 360);
+    const initial = halfHeight(50, 3);
+    assert.ok(Math.abs(halfHeight(lensFieldOfView(50, 1.5), 4.5) - initial) < 1e-9);
+    assert.ok(Math.abs(halfHeight(lensFieldOfView(50, 2), 3) - initial / 2) < 1e-9);
+  });
+
+  it('decodes packed bounds once, skips invalid positions, and isolates transformed copies', () => {
+    const half = THREE.DataUtils.toHalfFloat;
+    const words = new Uint32Array([0, half(-3) | (half(7) << 16), half(-2), 0,
+      0, half(8) | (half(2) << 16), half(6) | (81 << 16), 0, 0, 0x7c00, 0, 0]);
+    const mesh = { packedSplats: { packedArray: words, numSplats: 3 } } as unknown as SplatMesh;
+    const bounds = getLocalBounds(mesh)!;
+    assert.deepEqual(bounds.min.toArray(), [-3, 2, -2]);
+    bounds.translate(new THREE.Vector3(1, 1, 1));
+    assert.deepEqual(getLocalBounds(mesh)!.max.toArray(), [8, 7, 6]);
+  });
+
+  it('restores full tails on idle, detail, editing and model changes, then wakes on sort', () => {
+    const spark = { maxStdDev: Math.sqrt(8), maxPixelRadius: 512 } as SparkRenderer;
+    let settles = 0;
+    const mesh = { version: 0, numSplats: 2e6, updateVersion() { settles++; } } as SplatMesh;
+    const camera = new THREE.PerspectiveCamera();
+    const schedule = createPreviewSchedule(spark);
+    const draw = (time: number, mode = 'balanced', continuous = false) =>
+      schedule(time, camera, mesh, mode, continuous, 1920, 1080);
+    assert.equal(draw(0), true);
+    camera.position.x = 1;
+    assert.equal(draw(10), true);
+    assert.equal(spark.maxStdDev, Math.sqrt(8));
+    for (let t = 30; t <= 90; t += 20) { camera.position.x++; draw(t); }
+    assert.ok(spark.maxStdDev < Math.sqrt(8));
+    assert.equal(draw(200), true);
+    assert.equal(spark.maxPixelRadius, 512);
+    assert.equal(draw(500), false);
+    assert.equal(settles, 1);
+    spark.dirty = true;
+    assert.equal(draw(600), true);
+    camera.position.x++;
+    draw(620, 'detail');
+    assert.equal(spark.maxStdDev, Math.sqrt(8));
+    draw(630, 'balanced', true);
+    assert.equal(spark.maxStdDev, Math.sqrt(8));
+  });
+
+  it('only reuses the preceding matching revision and omits GPU resources', () => {
+    const cache = createViewerCache();
+    const mesh = { dispose() {}, packedSplats: {
+      numSplats: 1, packedArray: new Uint32Array(4), extra: { sh1: new Uint32Array(2), sh1Texture: {} },
+    } } as unknown as SplatMesh;
+    cache.track(mesh, 'scan:1', Promise.resolve('"etag"'));
+    cache.release(mesh);
+    assert.equal(cache.take('scan:2'), null);
+    cache.release(mesh);
+    assert.deepEqual(Object.keys(cache.take('scan:1')!.data.extra), ['sh1']);
+    assert.equal(cache.take('scan:1'), null);
+  });
+});
 
 describe('bounded external model detection', () => {
   const sharpHeader = [

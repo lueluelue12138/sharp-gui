@@ -1,5 +1,8 @@
 import os
 
+from flask import request
+from werkzeug.wsgi import FileWrapper
+
 from backend import runtime
 
 WORKSPACE_FILES_PREFIX = "workspace/"
@@ -128,3 +131,17 @@ def resolve_files_route_path(paths, filename):
         else DEFAULT_FILE_CACHE_SECONDS
     )
     return resolved_path, os.path.basename(resolved_path), cache_timeout
+
+
+def media_file_wrapper(file, block_size):
+    """让 Werkzeug 继续处理 Range/If-Range，减少模型和视频的磁盘读取和 TLS 写入次数。"""
+    size = 256 * 1024
+    # 手机常用 bytes=0-1 或后缀范围探测容器，避免为小请求预读整块。
+    requested = request.range
+    if requested and len(requested.ranges) == 1:
+        start, end = requested.ranges[0]
+        if end is not None:
+            size = min(size, end - start)
+        elif start < 0:
+            size = min(size, -start)
+    return FileWrapper(file, max(block_size, size))

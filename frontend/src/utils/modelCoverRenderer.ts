@@ -3,6 +3,12 @@ import { SparkRenderer, SplatMesh } from '@sparkjsdev/spark';
 
 import { getSplatFileTypeFromFormat, type ViewerModelFormat } from '@/constants/spark';
 
+import type { ModelAsset } from '@/types';
+import { DEFAULT_VIEWER_TRANSFORM } from '@/constants/viewerCoordinates';
+import { composeViewerModelQuaternion, getReconstructionCameraView } from '@/utils/viewerRuntime';
+import { estimateOpeningView, getLocalBounds } from '@/utils/viewerFraming';
+import { resolveViewerOrientation } from '@/utils/viewerOrientation';
+
 const COVER_WIDTH = 360;
 const COVER_HEIGHT = 225;
 // 加载后额外渲染若干帧，给 Spark 的异步排序留出时间，避免抓到空/未排序画面。
@@ -62,34 +68,34 @@ function canvasToBlob(canvas: HTMLCanvasElement): Promise<Blob> {
   });
 }
 
-interface SplatBoundsSource {
-  getBoundingBox?: (applyRotation?: boolean) => THREE.Box3;
-  packedSplats?: unknown;
-  extSplats?: unknown;
-  matrixWorld: THREE.Matrix4;
-}
-
-function frameCameraToMesh(camera: THREE.PerspectiveCamera, mesh: THREE.Object3D): void {
-  const center = new THREE.Vector3(0, 0, 0);
-  let radius = 1.6;
-
-  const source = mesh as unknown as SplatBoundsSource;
-  try {
-    if (typeof source.getBoundingBox === 'function' && (source.packedSplats || source.extSplats)) {
-      const box = source.getBoundingBox(true).clone();
-      box.applyMatrix4(mesh.matrixWorld);
-      if (!box.isEmpty()) {
-        const sphere = box.getBoundingSphere(new THREE.Sphere());
-        if (Number.isFinite(sphere.radius) && sphere.radius > 0) {
-          radius = sphere.radius;
-          center.copy(sphere.center);
-        }
-      }
-    }
-  } catch {
-    // 包围盒不可用时使用默认取景距离。
+function frameCameraToMesh(camera: THREE.PerspectiveCamera, mesh: SplatMesh, asset?: ModelAsset) {
+  const orientation = resolveViewerOrientation({
+    source: 'model-asset-imported',
+    sourceMediaType: asset?.source_media_type,
+    viewerOrientation: asset?.viewer_orientation,
+  }).mode;
+  const transform = asset?.viewer_transform ?? DEFAULT_VIEWER_TRANSFORM;
+  mesh.position.set(transform.positionX, transform.positionY, transform.positionZ);
+  mesh.quaternion.copy(composeViewerModelQuaternion(transform, orientation));
+  mesh.scale.setScalar(transform.scale);
+  mesh.updateMatrixWorld(true);
+  const view = getReconstructionCameraView(asset?.viewer_camera, mesh.matrixWorld, camera.aspect)
+    ?? estimateOpeningView(mesh, camera.aspect, orientation,
+      !asset?.source_media_type || asset.source_media_type === 'image');
+  if (view) {
+    camera.position.copy(view.position);
+    camera.up.copy(view.up);
+    camera.lookAt(view.target);
+    camera.fov = view.fov;
+    const distance = view.position.distanceTo(view.target);
+    camera.near = Math.min(camera.near, distance * 0.001);
+    camera.far = Math.max(camera.far, distance * 100);
+    camera.updateProjectionMatrix();
+    return;
   }
-
+  const sphere = getLocalBounds(mesh)?.applyMatrix4(mesh.matrixWorld).getBoundingSphere(new THREE.Sphere());
+  const center = sphere?.center ?? new THREE.Vector3();
+  const radius = sphere && sphere.radius > 0 ? sphere.radius : 1.6;
   const fov = (camera.fov * Math.PI) / 180;
   const distance = (radius / Math.sin(fov / 2)) * 1.35;
   const direction = new THREE.Vector3(0.72, 0.52, 1).normalize();
@@ -102,8 +108,9 @@ function frameCameraToMesh(camera: THREE.PerspectiveCamera, mesh: THREE.Object3D
 
 function disposeSparkRenderer(scene: THREE.Scene, sparkRenderer: SparkRenderer): void {
   scene.remove(sparkRenderer);
-  const geometry = (sparkRenderer as unknown as { geometry?: { dispose?: () => void } }).geometry;
-  geometry?.dispose?.();
+  sparkRenderer.dispose();
+  sparkRenderer.material.dispose();
+  sparkRenderer.geometry.dispose();
 }
 
 /**
@@ -113,6 +120,7 @@ function disposeSparkRenderer(scene: THREE.Scene, sparkRenderer: SparkRenderer):
 async function renderModelCoverBlobUnlocked(
   url: string,
   format: ViewerModelFormat,
+  asset?: ModelAsset,
 ): Promise<Blob> {
   const renderer = getSharedRenderer();
   const scene = new THREE.Scene();
@@ -125,14 +133,10 @@ async function renderModelCoverBlobUnlocked(
   try {
     mesh = new SplatMesh({ url, fileType: getSplatFileTypeFromFormat(format) });
     await mesh.initialized;
-    // 与 viewer 一致地纠正模型上下颠倒。
-    mesh.rotation.x = Math.PI;
-    mesh.updateMatrixWorld(true);
     scene.add(mesh);
-    frameCameraToMesh(camera, mesh);
+    frameCameraToMesh(camera, mesh, asset);
 
-    for (let frame = 0; frame < SORT_SETTLE_FRAMES; frame += 1) {
-      sparkRenderer.sortDirty = true;
+    for (let frame = 0; frame < SORT_SETTLE_FRAMES || (sparkRenderer.activeSplats === 0 && frame < 90); frame += 1) {
       renderer.render(scene, camera);
       await nextFrame();
     }
@@ -155,6 +159,7 @@ async function renderModelCoverBlobUnlocked(
 export async function renderModelCoverBlob(
   url: string,
   format: ViewerModelFormat,
+  asset?: ModelAsset,
 ): Promise<Blob> {
   const previous = sharedRenderTail;
   let release!: () => void;
@@ -163,7 +168,7 @@ export async function renderModelCoverBlob(
   });
   await previous;
   try {
-    return await renderModelCoverBlobUnlocked(url, format);
+    return await renderModelCoverBlobUnlocked(url, format, asset);
   } finally {
     release();
   }
@@ -215,10 +220,11 @@ export async function generateModelCoverFile(
   assetId: string,
   url: string | null,
   format: ViewerModelFormat,
+  asset?: ModelAsset,
 ): Promise<File> {
   if (url) {
     try {
-      const blob = await renderModelCoverBlob(url, format);
+      const blob = await renderModelCoverBlob(url, format, asset);
       return new File([blob], `${assetId}-cover.${blobExtension(blob)}`, { type: blob.type });
     } catch {
       // 渲染失败时继续走占位兜底。

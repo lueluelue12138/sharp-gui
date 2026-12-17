@@ -90,7 +90,7 @@ export function getReconstructionCameraView(
   if (!hint || !Number.isFinite(viewportAspect) || viewportAspect <= 0) return null;
   const vectors = [hint.position, hint.target, hint.up];
   if (!vectors.every((vector) => Array.isArray(vector) && vector.length === 3
-    && vector.every((value) => typeof value === 'number' && Number.isFinite(value)))) return null;
+    && vector.every((value) => typeof value === 'number' && Number.isFinite(value) && Math.abs(value) <= 1e6))) return null;
   if (!Number.isFinite(hint.fov_y_degrees) || hint.fov_y_degrees <= 1 || hint.fov_y_degrees >= 179
     || !Number.isFinite(hint.aspect) || hint.aspect <= 0.01 || hint.aspect >= 100) return null;
 

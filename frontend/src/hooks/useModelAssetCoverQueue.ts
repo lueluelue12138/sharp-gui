@@ -63,7 +63,7 @@ export function useModelAssetCoverQueue(
         activeCountRef.current += 1;
 
         const openFormat = next.default_open_format ?? next.primary_format ?? next.formats[0] ?? null;
-        generateModelCoverFile(next.id, next.default_open_url ?? null, openFormat)
+        generateModelCoverFile(next.id, next.default_open_url ?? null, openFormat, next)
           .then((file) => uploadModelAssetCover(next.id, file, 'system'))
           .then((updated) => {
             // The callback updates the global asset store. Keep the completed

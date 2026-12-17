@@ -1,8 +1,8 @@
 import os
 
-from flask import Blueprint, abort, current_app, send_from_directory
+from flask import Blueprint, abort, current_app, request, send_from_directory
 
-from backend.services.static_files import resolve_files_route_path
+from backend.services.static_files import media_file_wrapper, resolve_files_route_path
 
 bp = Blueprint("files", __name__)
 
@@ -13,6 +13,9 @@ def serve_files(filename):
     resolved_path, basename, cache_timeout = resolve_files_route_path(paths, filename)
     if not resolved_path:
         abort(404)
+
+    if basename.lower().endswith(('.ply', '.spz', '.splat', '.rad')):
+        request.environ.setdefault("wsgi.file_wrapper", media_file_wrapper)
 
     return send_from_directory(
         os.path.dirname(resolved_path),

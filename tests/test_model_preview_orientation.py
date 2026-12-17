@@ -129,6 +129,45 @@ def test_model_asset_api_projects_orientation_to_details_and_companion_files(cli
         )
 
 
+def test_import_recovers_camera_only_for_identical_local_copy(tmp_path):
+    paths = build_path_context({"workspace_folder": str(tmp_path / "workspace")})
+    ensure_runtime_directories(paths)
+    camera = dict(position=[1, 2, 3], target=[0, 0, 0], up=[0, 0, 1],
+                  fov_y_degrees=38, aspect=16 / 9)
+    payload = b'ply\n' + bytes(1024 * 1024) + b'a'
+    write_model(paths, 'scan', 'ply', payload)
+    model_gallery.write_model_metadata(paths, 'scan', {
+        'source_media_type': 'multiview', 'viewer_camera': camera,
+    })
+    copied, other = model_assets.import_model_assets(paths, [
+        FileStorage(stream=BytesIO(payload), filename='renamed.ply'),
+        FileStorage(stream=BytesIO(payload[:-1] + b'b'), filename='scan.ply'),
+    ])['assets']
+    assert copied['viewer_camera'] == camera
+    assert copied['source_media_type'] is None
+    assert model_assets.get_model_asset(paths, copied['id'])['viewer_camera'] == camera
+    assert other['viewer_camera'] is None
+    again = model_assets.import_model_assets(paths, [
+        FileStorage(stream=BytesIO(payload), filename='another.ply'),
+    ])['assets'][0]
+    assert again['viewer_camera'] == camera
+
+
+def test_model_file_delivery_preserves_validators_ranges_and_bytes(app, client):
+    paths = app.config['PATH_CONTEXT']
+    payload = bytes(range(256)) * 3000
+    write_model(paths, 'scan', 'ply', payload)
+    url = '/files/workspace/outputs/scan.ply'
+    response = client.head(url)
+    assert response.content_length == len(payload)
+    etag = response.headers['ETag']
+    part = client.get(url, headers={'Range': 'bytes=262141-262151', 'If-Range': etag})
+    assert part.status_code == 206 and part.data == payload[262141:262152]
+    assert client.get(url, headers={'Range': 'bytes=-4'}).data == payload[-4:]
+    assert client.get(url, headers={'If-None-Match': etag}).status_code == 304
+    assert client.get(url, headers={'Range': 'bytes=1-3', 'If-Range': '"other"'}).data == payload
+
+
 def test_imported_asset_uses_generic_preview_without_claiming_video_provenance(tmp_path):
     paths = build_path_context({"workspace_folder": str(tmp_path / "workspace")})
     ensure_runtime_directories(paths)

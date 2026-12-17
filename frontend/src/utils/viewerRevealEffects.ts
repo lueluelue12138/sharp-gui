@@ -1,6 +1,8 @@
 import { dyno, type GsplatModifier, type SplatMesh } from '@sparkjsdev/spark';
 import * as THREE from 'three';
 
+import { getLocalBounds } from '@/utils/viewerFraming';
+
 export type ActiveRevealEffectId = 'default' | 'magic' | 'spread' | 'unroll' | 'twister' | 'rain';
 export type RevealEffectId = 'none' | ActiveRevealEffectId;
 export type RevealEffectPreferenceId = ActiveRevealEffectId;
@@ -340,8 +342,8 @@ export function updateRevealEffectBounds(
   mesh: SplatMesh,
 ): void {
   try {
-    const bbox = mesh.getBoundingBox(true).clone();
-    if (bbox.isEmpty()) return;
+    const bbox = getLocalBounds(mesh);
+    if (!bbox) return;
 
     const center = bbox.getCenter(new THREE.Vector3());
     const size = bbox.getSize(new THREE.Vector3());

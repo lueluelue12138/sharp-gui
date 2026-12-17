@@ -72,7 +72,9 @@ export function ShareViewer({ manifest, encoded, name }: ShareViewerProps) {
   const stopStick = () => { sceneRef.current?.move(0, 0); setStick({ x: 0, y: 0 }); };
   const stopMotion = () => { setAutoRotate(false); sceneRef.current?.setAutoRotate(false); stopStick(); };
   const retry = () => { stopMotion(); setStatus({ stage: 'preparing', value: 0, count: 0, error: null }); setAttempt((current) => current + 1); };
-  const source = manifest.sourceMediaType === 'video' ? text.sourceVideo : manifest.sourceMediaType === 'image' ? text.sourceImage : text.sourceUnknown;
+  const source = manifest.sourceMediaType === 'video' ? text.sourceVideo
+    : manifest.sourceMediaType === 'multiview' ? text.sourceMultiview
+      : manifest.sourceMediaType === 'image' ? text.sourceImage : text.sourceUnknown;
   const action = (callback: () => void) => { stopMotion(); callback(); };
   return (
     <main className={`${styles.viewer} ${background === 1 ? styles.black : background === 2 ? styles.light : ''}`}>
