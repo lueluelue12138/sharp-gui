@@ -1,12 +1,12 @@
 # Windows 便携包体积盘点与精简方案
 
-核对日期：2026-10-19；Sharp GUI 基线 `bc86e535`，portable runtime revision 3；上游固定标签 OOOSplat `0.6.0`（`c49963e61bf8636409db3af79422f724eec001c6`）。
+核对日期：2026-10-19；Sharp GUI 基线 `bc86e535`，portable runtime revision 3；对照项目固定标签 `0.6.0`（`c49963e61bf8636409db3af79422f724eec001c6`）。
 
 ## 结论与口径
 
 完整包可以精简，但保留当前单图 ML-Sharp、视频重建和离线使用能力时，不能仅靠删缓存压到 200 MB。单图使用的 PyTorch/CUDA 与模型权重是主要差异。视频专用包或首次联网安装依赖的启动器可以更小，但属于另一种发行形态。
 
-OOOSplat 官方 Windows 安装器展示为 **229 MB**，SHA256 为 `779058a55d58ffda3ccecf5dd89ef4dc7eee188603acb08f2f074f02279c3ac4`。这是压缩安装器的下载大小，不是安装后体积。[官方发布资产](https://github.com/ooolabdev/ooosplat/releases/expanded_assets/0.6.0)
+对照项目的 Windows 安装器标注为 **229 MB**，SHA256 为 `779058a55d58ffda3ccecf5dd89ef4dc7eee188603acb08f2f074f02279c3ac4`。这是压缩安装器的下载大小，不是安装后体积。[官方发布资产](https://github.com/ooolabdev/ooosplat/releases/expanded_assets/0.6.0)
 
 原来的 `sharp-gui-portable-validation` 和验证包已删除，本轮没有重测它，也没有重新下载或解压大包。下面全部为**当前构建源组件的逻辑文件字节**，包含部分构建时会排除的缓存；不同目录复制到同一目标时还会覆盖，所以不能把汇总当成最终 ZIP 或精确解压体积。1 GiB = 1,073,741,824 字节，1 MiB = 1,048,576 字节。
 
@@ -32,9 +32,9 @@ OOOSplat 官方 Windows 安装器展示为 **229 MB**，SHA256 为 `779058a55d58
 - Brush 根目录与 `upstream-release/` 下的 `brush_app.exe` 都是 158,758,912 字节，SHA256 均为 `37e46cbf808b9983dd15a5f9a25328dbe43e7e06d53c4f59fbeaeb10e3a5b34a`。来源归档副本用于保留原始许可/资料；去重需同步来源策略，不能删除整个目录。
 - 离线 HTML 导出实际读取五项资源：`three.module.js`、`three.core.js`、`OrbitControls.js`、`Pass.js`、`spark.module.js`，当前合计 7,428,396 字节（7.08 MiB）。它们由 `backend/services/export_html.py` 读取，不能因首页已打包进 dist 就删除全部 node_modules。
 
-## 与 OOOSplat 0.6.0 的实际差异
+## 两种发行方式的组件差异
 
-| 项目 | Sharp GUI 当前构建源 | OOOSplat 0.6.0 固定配置 |
+| 项目 | Sharp GUI 当前构建源 | 对照项目 0.6.0 固定配置 |
 | --- | --- | --- |
 | 应用与图片能力 | Python/Flask；ML-Sharp 单图生成；模型库、图库、视频、分享 | Tauri/Rust 的本地多视图/视频训练应用；未打包我们的 ML-Sharp 单图推理环境和权重 |
 | 图片推理依赖 | PyTorch `2.8.0+cu128`、torchvision `0.23.0+cu128`、gsplat `1.5.3` | 原生 Brush 训练，不依赖这套 Python 推理链 |

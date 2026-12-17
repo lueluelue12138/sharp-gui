@@ -1,6 +1,6 @@
 ## Why
 
-复核 OOOSplat 0.6.0 时发现其 GPU 故障诊断值得借鉴：当前视频管线把普通 `MemoryError` 和含糊的内存分配失败视为显存不足，可能不必要地降低高斯预算并重试。驱动重置也缺少独立、可理解的提示。
+当前视频管线把普通 `MemoryError` 和含糊的内存分配失败视为显存不足，可能不必要地降低高斯预算并重试。驱动重置也缺少独立、可理解的提示。
 
 ## What Changes
 
@@ -24,5 +24,5 @@
 - `backend/services/video_reconstruction.py` 的故障分类与现有重试调用。
 - `frontend/src/i18n` 中的错误文案及对应 `frontend/dist` 产物。
 - `tests/test_video_pipeline.py`、服务和前端合约回归测试。
-- `docs/ooosplat-0.6-review.md` 和本地、不纳入版本管理的 `docs/todo.md`。
+- `docs/video-reconstruction-runtime-review.md` 和本地、不纳入版本管理的 `docs/todo.md`。
 - 依赖、固定 Brush v0.3.0 与便携运行时修订保持现有版本。

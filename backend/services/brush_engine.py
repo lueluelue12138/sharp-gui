@@ -309,7 +309,7 @@ def _valid_tracks(model_dir, points):
 def plan_training_budget(dataset, profile, quality, *, initial_count=0, alpha_pixels=None):
     """按已注册训练像素和三角化轨迹估计点数，保留原始分辨率和初始化点。
 
-    普通视角预算参照 OOOSplat 0.9.1 docs/FINE_SPLAT_BUDGET.md 的静态公式。
+    普通视角的预算公式来源见 THIRD_PARTY_NOTICES.md 的多视角重建部分。
     COLMAP 每个二进制点为 51 字节固定记录，另有每次观测 8 字节的变长轨迹。
     """
     cameras = read_cameras(dataset['model_dir'])

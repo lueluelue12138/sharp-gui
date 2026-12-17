@@ -23,7 +23,7 @@ export function rotateModelAtOrigin(
 }
 
 /**
- * Map the edited world back to the ordinary PLY display basis, as OOOSplat does.
+ * Map the edited world back to the original PLY display basis.
  * Geometry, Gaussian rotations and SH are then baked by the backend in file space.
  * Reimporting the PLY requires no viewer_transform or origin compatibility marker.
  */

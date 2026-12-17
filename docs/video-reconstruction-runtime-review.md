@@ -1,8 +1,8 @@
-# OOOSplat 0.6.0 视频重建复核（2026-10-19）
+# 视频重建引擎与故障处理复核（2026-10-19）
 
 ## 基线与证据
 
-- 之前实际画质对照使用本机 **OOOSplat 0.5.0**，源帧、RGB、相机与统一渲染记录见 [画质复核](video-reconstruction-quality.md)。该记录另注明参考源码 `0e19a3b74122c3bab0103bc2ad3140da0853c74f`；安装版实测与后续源码默认值不可混用。
+- 本次源码复核的历史基线为 `0e19a3b74122c3bab0103bc2ad3140da0853c74f`。安装版的源帧、相机与渲染实测见[画质复核](video-reconstruction-quality.md)。后续源码中的默认值不能代替实测配置。
 - 本轮直接比较官方标签：`0.5.0 = f10b1c05350eda8e1a129c2ef58e999e2053f928`，`0.6.0 = c49963e61bf8636409db3af79422f724eec001c6`。原仓库采用 [Apache-2.0](https://github.com/ooolabdev/ooosplat/blob/0.6.0/LICENSE)。本轮借鉴故障分型设计，独立实现，不复制其 Rust 实现。
 - [0.5.0 发布说明](https://github.com/ooolabdev/ooosplat/releases/tag/0.5.0) 已包含桥接补帧、显存感知训练、一次 OOM 恢复与补拍；这些不能全算作新版新增。[0.6.0 发布说明](https://github.com/ooolabdev/ooosplat/releases/tag/0.6.0) 记录了后续修订。
 
