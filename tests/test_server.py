@@ -1,7 +1,43 @@
+from http.client import HTTPResponse
 import os
+import socket
+import ssl
 import sys
+import threading
+
+import pytest
+from werkzeug.serving import make_server, make_ssl_devcert
 
 from backend import server
+
+
+def test_https_preconnection_does_not_block_another_browser_request(tmp_path):
+    pytest.importorskip("cryptography")
+    cert, key = make_ssl_devcert(str(tmp_path / "local"), host="localhost")
+    client = ssl.create_default_context(cafile=cert)
+
+    def app(environ, start_response):
+        assert environ["wsgi.url_scheme"] == "https"
+        start_response("200 OK", [("Content-Type", "text/plain")])
+        return [b"ready"]
+
+    with make_server("127.0.0.1", 0, app, threaded=True, **server._https_options(cert, key)) as httpd:
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # The first connection deliberately sends no data until the
+            # second request has received its complete HTTPS response.
+            with socket.create_connection(httpd.server_address, timeout=3):
+                with socket.create_connection(httpd.server_address, timeout=3) as conn:
+                    with client.wrap_socket(conn, server_hostname="localhost") as tls:
+                        tls.sendall(b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n")
+                        with HTTPResponse(tls) as response:
+                            response.begin()
+                            assert response.status == 200
+                            assert response.read() == b"ready"
+        finally:
+            httpd.shutdown()
+            thread.join(timeout=3)
 
 
 def test_windows_supervisor_restarts_only_for_the_reserved_exit_code(monkeypatch):

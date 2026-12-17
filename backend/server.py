@@ -1,9 +1,12 @@
 import os
 import socket
+import ssl
 import subprocess
 import sys
 import threading
 import time
+
+from werkzeug.serving import WSGIRequestHandler
 
 from backend import runtime
 from backend.config import coerce_bool, get_access_control_config
@@ -11,6 +14,35 @@ from backend.services.workspace_lock import WorkspaceInUseError
 
 WINDOWS_RESTART_EXIT_CODE = 75
 WINDOWS_SERVER_CHILD_ENV = "SHARP_WINDOWS_SERVER_CHILD"
+
+
+class _ThreadedTLSContext(ssl.SSLContext):
+    """Defer the handshake so a browser preconnection cannot stall accept()."""
+
+    def wrap_socket(self, sock, **kwargs):
+        kwargs["do_handshake_on_connect"] = False
+        return super().wrap_socket(sock, **kwargs)
+
+
+class _HTTPSRequestHandler(WSGIRequestHandler):
+    def handle(self):
+        # Werkzeug runs handle() on a request thread. Limit only the TLS
+        # handshake, preserving the normal timeout for uploads and streams.
+        timeout = self.connection.gettimeout()
+        try:
+            self.connection.settimeout(10)
+            self.connection.do_handshake()
+        except OSError:
+            return
+        finally:
+            self.connection.settimeout(timeout)
+        super().handle()
+
+
+def _https_options(cert_file, key_file):
+    context = _ThreadedTLSContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert_file, key_file)
+    return {"ssl_context": context, "request_handler": _HTTPSRequestHandler}
 
 
 def get_local_ip():
@@ -134,10 +166,8 @@ def run_server(app):
 
     if os.path.exists(cert_file) and os.path.exists(key_file):
         protocol = "https"
-        ssl_ctx = (cert_file, key_file)
     else:
         protocol = "http"
-        ssl_ctx = None
 
     startup_access_config = get_access_control_config(persist_missing=False)
     lan_bind_enabled = coerce_bool(startup_access_config.get("lan_bind_enabled"), True)
@@ -168,9 +198,9 @@ def run_server(app):
         "use_debugger": runtime.SHARP_DEBUG,
         "use_reloader": runtime.SHARP_DEBUG,
     }
-    if ssl_ctx:
-        run_kwargs["ssl_context"] = ssl_ctx
     try:
+        if protocol == "https":
+            run_kwargs.update(_https_options(cert_file, key_file))
         app.run(**run_kwargs)
     finally:
         if is_serving_process:
